@@ -16,6 +16,7 @@ mod diag;
 mod dock;
 mod floating;
 mod genie_gpu;
+mod matched_glass;
 mod motion;
 mod a11y;
 mod hover;
@@ -840,9 +841,23 @@ impl Bar {
         self.sync_thumbs();
     }
 
-    /// Solid / pure themes and the frosted fallback: the glass refracts a flat frame of the surface colour.
+    /// Populate the texture when no desktop frame is needed or available.
     fn upload_flat(&mut self) {
         self.origin = None;
+        if self.dock.settings.matched_glass() && !self.test_pill {
+            // Discard prior capture and adaptation state immediately when switching in place.
+            self.capture_rect = None;
+            self.frame_size = matched_glass::SIZE;
+            self.lum = matched_glass::LUMINANCE;
+            self.lum_target = self.lum;
+            self.card_lum = self.lum;
+            self.rel_lum_target = 0.0;
+            self.ink = 0.0;
+            self.dock.glass_ink = 0.0;
+            self.renderer.upload(self.frame_size.0, self.frame_size.1, matched_glass::backdrop());
+            self.dirty = true;
+            return;
+        }
         // Under the cover backdrop the frame is the cover itself, stretched over the capsule: the glass blurs and refracts
         // it, and the bulge past the capsule shows the cover's own edges.
         if self.dock.has_music_backdrop() && !self.test_pill {
@@ -909,7 +924,8 @@ impl Bar {
         }
         // The cover backdrop (« Ambiance Musique » on a solid theme): the glass refracts the cover itself (`upload_flat`),
         // bulge included, with no white veil / rim lifting it (Frost White's glass did).
-        let colours = !d.settings.ambiance_cover && d.ambient.is_some() && !self.live();
+        let matched = d.settings.matched_glass() && !self.test_pill;
+        let colours = !matched && !d.settings.ambiance_cover && d.ambient.is_some() && !self.live();
         if d.has_music_backdrop() || colours {
             frost.pure = 0.0;
             frost.tint = 0.0;
@@ -917,7 +933,13 @@ impl Bar {
         }
         // « Ambiance Musique » (the playing cover) wins over « Teinte du verre »; both colour the live glass only, and the
         // cover's colours a solid theme that does not show the cover.
-        let tint = if self.live() || colours { d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint)) } else { None };
+        let tint = if matched {
+            matched_glass::tint(&d.settings.glass_tint)
+        } else if self.live() || colours {
+            d.ambient.or_else(|| ui::theme::tint_palette(&d.settings.glass_tint))
+        } else {
+            None
+        };
         Look {
             frost,
             radius: d.radius(),
@@ -929,7 +951,8 @@ impl Bar {
             bulge: if d.settings.glass_bulge { 1.0 } else { 0.0 },
             edge_dir: if d.top() { -1.0 } else { 1.0 },
             ambient: tint.unwrap_or([[1.0; 3]; 3]),
-            ambient_mix: if tint.is_some() { 1.0 } else { 0.0 },
+            // Keep the shader's uniform tint fill, skip its three position-dependent album light pools.
+            ambient_mix: if tint.is_some() && !matched { 1.0 } else { 0.0 },
             // A solid theme keeps its own colour under the glow.
             tint_fill: if tint.is_some() && !colours { 1.0 } else { 0.0 },
             // « Mode Clear »: no bar background, the items carry their own capsules (dock.rs).
@@ -952,6 +975,9 @@ impl Bar {
 
     /// The last captured frame holds everything behind the open card.
     fn card_captured(&self) -> bool {
+        if self.dock.settings.matched_glass() && !self.test_pill {
+            return self.card_area.is_some();
+        }
         let (Some(a), Some(o), true) = (self.card_area, self.origin, self.live()) else { return false };
         a.left >= o[0] && a.top >= o[1] && a.right <= o[0] + self.frame_size.0 as i32 && a.bottom <= o[1] + self.frame_size.1 as i32
     }
@@ -1077,6 +1103,15 @@ impl Bar {
                     }
                 };
                 frame.cards.iter().map(one).collect()
+            }
+            None if shown > 0.0 && self.dock.settings.matched_glass() && !self.test_pill => {
+                let look = self.card_look();
+                frame.cards.iter().map(|&([x, y, w, h], alpha)| GlassDraw {
+                    look: Look { opacity: alpha * shown, ..look },
+                    hover: Default::default(),
+                    viewport: [(x - PAD) * s, (y - PAD) * s, (w + 2.0 * PAD) * s, (h + 2.0 * PAD) * s],
+                    inner,
+                }).collect()
             }
             None => Vec::new(),
         };
@@ -2728,7 +2763,7 @@ impl App {
     }
 
     fn dock_ambiance_enabled(&self, media: &serde_json::Value) -> bool {
-        self.settings.music_ambiance && matches!(widgets::data::text(media, "status"), "Playing" | "Changing")
+        !self.settings.matched_glass() && self.settings.music_ambiance && matches!(widgets::data::text(media, "status"), "Playing" | "Changing")
     }
 
     /// Which dock (`0..bars.len()`) should animate `soundWave` and `musicAmbiance` for `source_app`:
@@ -3461,7 +3496,7 @@ impl App {
         if new.launch_at_login != old.launch_at_login {
             set_autostart(new.launch_at_login);
         }
-        if new.music_ambiance != old.music_ambiance {
+        if new.music_ambiance != old.music_ambiance || new.matched_glass() != old.matched_glass() {
             self.sync_ambient();
         }
         if new.dynamic_notch != old.dynamic_notch {
@@ -4864,8 +4899,9 @@ impl ApplicationHandler<UserEvent> for App {
                 sable_core::perf::log(&format!("bar widgets={}", shown.join(",")));
                 for b in &self.bars {
                     sable_core::perf::log(&format!(
-                        "bar {} shown={} visible={} auto_hidden={} full={} peek={} frame={}x{} capture_rect={:?} hidden_anim={:.2}",
-                        b.label, b.shown, b.visible(), b.auto_hidden, b.full, b.peek, b.frame_size.0, b.frame_size.1, b.capture_rect, b.dock.slide_amount()
+                        "bar {} shown={} visible={} auto_hidden={} full={} peek={} frame={}x{} capture_rect={:?} hidden_anim={:.2} matched={} lum={:.2} tint={:?}",
+                        b.label, b.shown, b.visible(), b.auto_hidden, b.full, b.peek, b.frame_size.0, b.frame_size.1, b.capture_rect, b.dock.slide_amount(),
+                        b.dock.settings.matched_glass(), b.lum, b.look().ambient[0]
                     ));
                 }
             }
@@ -5568,6 +5604,29 @@ fn card_came_back(at_start: &[(i32, u32)], now: &[(i32, u32)]) -> bool {
 #[cfg(test)]
 mod body_tests {
     use super::*;
+
+    #[test]
+    fn matched_glass_skips_both_captures_and_retains_optics() {
+        let mut s = Settings {
+            theme: "liquid-glass".into(),
+            match_glass_colors: true,
+            dock_all_monitors: true,
+            glass_all_monitors: true,
+            bars_per_screen: true,
+            ..Settings::default()
+        };
+        let screens = std::collections::BTreeMap::from([("second".to_string(), Settings::default())]);
+        for live_ok in [false, true] {
+            let body = shared_body(&s, &screens, live_ok);
+            assert_eq!(body, Body::Solid);
+            assert_eq!(own_body(body, &s), Body::Solid);
+            let optical = frost_preset(&s.theme, s.glass_frost_level as f32);
+            assert_eq!(optical.pure, 0.0);
+            assert!(optical.refraction > 0.0 && optical.rim > 0.0);
+        }
+        s.match_glass_colors = false;
+        assert_eq!(shared_body(&s, &screens, true), Body::Live);
+    }
 
     #[test]
     fn only_a_new_graphics_card_restarts_lucent() {

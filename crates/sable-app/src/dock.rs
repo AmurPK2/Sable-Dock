@@ -3766,7 +3766,7 @@ fn windows_logo([x, y, w, h]: [f32; 4], opacity: f32) -> [Quad; 4] {
 /// The body `settings` paint the capsule with (live capture only where the theme wants it and Windows allows it).
 pub fn body_of(settings: &Settings, live_ok: bool) -> Body {
     match theme::theme(&settings.theme, &settings.accent).body {
-        Body::Live if !live_ok || settings.clear_mode => Body::Solid,
+        Body::Live if !live_ok || settings.clear_mode || settings.matched_glass() => Body::Solid,
         b => b,
     }
 }

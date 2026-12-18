@@ -956,7 +956,7 @@ fn build() -> Table {
         Ctl::Slider { get: Settings::dock_extra_height, set: Settings::set_dock_extra_height, min: 0.0, max: MAX_BAR_EXTRA, step: 1.0, fmt: px },
     );
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
-    b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
+    b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors && !s.matched_glass();
     b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
     b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
@@ -1081,6 +1081,8 @@ fn build() -> Table {
     b.row(K("settings.dockRadius"), Some("settings.dockRadiusHint"), Ctl::Slider { get: |s| s.dock_radius, set: |s, v| s.dock_radius = v, min: 8.0, max: 34.0, step: 1.0, fmt: px });
     // Same ranges as SettingsModal's dials and the core's load-time clamps (8..34 px, 50..200 %).
     b.row(K("settings.refraction"), Some("settings.refractionHint"), Ctl::Slider { get: |s| s.glass_refraction, set: |s, v| s.glass_refraction = v, min: 0.5, max: 2.0, step: 0.05, fmt: pct });
+    b.row(K("settings.matchGlassColors"), Some("settings.matchGlassColorsHint"), toggle!(match_glass_colors)).show =
+        |s| !s.clear_mode && matches!(s.theme.as_str(), "liquid-glass" | "matte-glass");
     b.row(
         K("settings.glassTint"),
         Some("settings.glassTintHint"),
@@ -3040,6 +3042,21 @@ mod tests {
         assert!(s.providers.read_local_usage);
         set(&mut s, false);
         assert!(!get(&s));
+    }
+
+    #[test]
+    fn matched_glass_switch_preserves_the_live_capture_preference() {
+        let table = table();
+        let find = |name: &str| table.rows.iter().find(|r| matches!(r.label, Label::Key(k) if k == name)).unwrap();
+        let row = find("settings.matchGlassColors");
+        let live = find("settings.glassAllMonitors");
+        let Ctl::Toggle(get, set) = row.ctl else { panic!("missing glass switch") };
+        let mut s = Settings { dock_all_monitors: true, glass_all_monitors: true, ..Settings::default() };
+        assert!((row.show)(&s) && !get(&s));
+        set(&mut s, true);
+        assert!(!(live.show)(&s) && s.matched_glass());
+        set(&mut s, false);
+        assert!((live.show)(&s) && s.uses_glass_capture() && s.glass_all_monitors);
     }
 
     #[test]

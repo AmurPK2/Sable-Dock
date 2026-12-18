@@ -4,7 +4,7 @@
 
 A compact liquid-glass dock for Windows with a local view of your coding activity. Pin apps, manage windows, launch games, and see Codex and Claude Code token counts without connecting a provider account.
 
-**1.0.0 · Windows x64 · Native Rust and Direct3D 12**
+**1.0.1 · Windows x64 · Native Rust and Direct3D 12**
 
 ## First run
 
@@ -14,6 +14,12 @@ A compact liquid-glass dock for Windows with a local view of your coding activit
 4. Click either tile for input, output, cache reads and cache writes. The first scan can take a while. The dock stays usable during the scan.
 
 **Press Ctrl + Alt + Shift + R to bring back the Windows taskbar.** You can also run `.\sable-dock.exe --quit` from its folder. A second copy of the same executable watches for crashes and restores the taskbar. The optional Windows key and Alt+Tab handler also runs from this executable under the current user.
+
+## Matching glass on multiple displays
+
+In **Settings → Appearance**, select Liquid Glass or Matte Liquid Glass and enable **Match glass colors**. Keep the same theme and tint on each display. Both docks use the same built-in reflection texture, so windows, wallpaper and album artwork cannot change the glass color. Frost, refraction, highlights and the animated lens still work. The dock background no longer needs live desktop capture.
+
+Switch it off to return to live refraction of each screen's contents. Your previous **Liquid glass on every screen** setting will still be there. Display calibration, HDR and hardware brightness can affect how identical colors look on different monitors.
 
 ## What counts as usage
 

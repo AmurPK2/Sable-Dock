@@ -283,6 +283,8 @@ pub struct Settings {
     /// « Verre liquide sur tous les écrans »: extra docks get their own live capture (one more desktop
     /// duplication and thread per extra screen, so more CPU / RAM). Off by default: they paint the theme surface.
     pub glass_all_monitors: bool,
+    /// Refract the same built-in texture on every dock, independent of desktop content.
+    pub match_glass_colors: bool,
     /// macOS genie on dock minimize / restore; off = Windows' own window animation.
     pub macos_window_animation: bool,
     /// Motion used while `macos_window_animation` is on: "genie" | "pop" | "glide" | "windows" | "none" (old "warp" = genie).
@@ -482,6 +484,7 @@ impl Default for Settings {
             auto_hide_dock: true,
             dock_all_monitors: true,
             glass_all_monitors: false,
+            match_glass_colors: false,
             macos_window_animation: true,
             window_animation_style: "genie".into(),
             window_animation_speed: "normal".into(),
@@ -741,9 +744,13 @@ impl Settings {
         had_picture || previous_windows != windows
     }
 
-    /// The liquid-glass backdrop is captured only while the bar itself is drawn: Mode Clear removes it.
+    pub fn matched_glass(&self) -> bool {
+        self.match_glass_colors && !self.clear_mode && matches!(self.theme.as_str(), "liquid-glass" | "matte-glass")
+    }
+
+    /// Clear mode hides the body. Matched glass samples a local texture instead of the desktop.
     pub fn uses_glass_capture(&self) -> bool {
-        matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode
+        matches!(self.theme.as_str(), "liquid-glass" | "matte-glass") && !self.clear_mode && !self.match_glass_colors
     }
 
     /// The dock's band comes off the work area: « Réserver l'espace » with a dock that stays on screen.
@@ -1054,6 +1061,25 @@ mod tests {
         // The removed Midnight Obsidian theme loads as Obsidian Black.
         assert_eq!(Settings::parse(r#"{"schema":8,"theme":"midnight"}"#).0.theme, "obsidian");
         assert!(!s.uses_glass_capture());
+    }
+
+    #[test]
+    fn matched_glass_is_optional_and_persists_without_disabling_motion() {
+        let (mut s, _) = Settings::parse(r#"{"schema":11,"theme":"liquid-glass","glassAllMonitors":true}"#);
+        assert!(s.uses_glass_capture() && !s.matched_glass());
+        s.match_glass_colors = true;
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""matchGlassColors":true"#));
+        let (mut s, _) = Settings::parse(&json);
+        assert!(s.matched_glass() && !s.uses_glass_capture());
+        assert!(s.glass_bulge && s.icon_magnify && s.glass_all_monitors);
+        s.theme = "matte-glass".into();
+        assert!(s.matched_glass() && !s.uses_glass_capture());
+        s.clear_mode = true;
+        assert!(!s.matched_glass() && !s.uses_glass_capture());
+        s.clear_mode = false;
+        s.theme = "obsidian".into();
+        assert!(!s.matched_glass() && !s.uses_glass_capture());
     }
 
     #[test]
