@@ -165,8 +165,8 @@ struct PerDock {
     full: Option<bool>,
     /// A fullscreen video (no game) is in front on this screen.
     video: bool,
-    /// The window that covers this screen (`keep_others`), 0 when none.
-    cover: isize,
+    /// Actual covering window on this monitor, independent of the global game debounce.
+    cover: Option<Cover>,
     maximized: bool,
     /// Keeps the dock behind a fullscreen app through foreground flickers, and the window that hid it.
     hold: FullscreenHold,
@@ -179,10 +179,25 @@ struct PerDock {
     stale: StaleHold,
 }
 
-/// A fullscreen app (or a game covering it) is in front on `monitor` now.
-pub fn fullscreen_in_front(monitor: RECT) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Cover {
+    hwnd: isize,
+    game: bool,
+}
+
+fn game_on(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
+    fg.is_some_and(|f| f.monitor == monitor && f.is_game() && !f.own_process && !f.wallpaper)
+}
+
+/// A keyboard shortcut can arrive before the foreground hook's visibility update.
+/// Startup can also land on a second screen with a game already on the first.
+pub fn blocks_dock_now(monitor: RECT, hide_full: bool, game_mode: bool) -> bool {
+    if !hide_full && !game_mode { return false; }
     let fg = foreground_info(unsafe { GetForegroundWindow() });
-    should_hide_for(fg.as_ref(), monitor, fg.is_some() && d3d_fullscreen())
+    let fg = fg.as_ref();
+    (game_mode && game_on(fg, monitor))
+        || (hide_full && should_hide_for(fg, monitor, fg.is_some() && d3d_fullscreen()))
+        || (elsewhere(fg, monitor) && game_cover_on(monitor).is_some())
 }
 
 impl PerDock {
@@ -206,7 +221,7 @@ fn resolve_gaming(was_gaming: bool, game_mode: bool, fg: Option<&ForegroundInfo>
         *un_game_since = None;
         return (false, false);
     }
-    if fg.is_some_and(|f| f.game && !f.own_process) {
+    if fg.is_some_and(|f| f.is_game() && !f.own_process) {
         *un_game_since = None;
         return (true, false);
     }
@@ -359,13 +374,54 @@ fn covers_split(rects: &[RECT], monitor: RECT) -> bool {
 /// `keep_others`: focus is on another screen (or the desktop, whose window spans them all), so whatever covered this
 /// one may still do so.
 fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
-    fg.is_none_or(|f| f.monitor != monitor || matches!(f.class.as_str(), "Progman" | "WorkerW"))
+    fg.is_none_or(|f| f.own_process || f.monitor != monitor || SHELL_CLASSES.contains(&f.class.as_str()))
+}
+
+fn visible_app(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() { return false; }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, std::mem::size_of::<u32>() as u32);
+        cloaked == 0
+    }
+}
+
+/// Inspect the first normal window on this screen, in Z order. Used only
+/// for a new dock or an explicit shortcut, never by the steady-state poll.
+fn game_cover_on(monitor: RECT) -> Option<Cover> {
+    struct Probe { monitor: RECT, cover: Option<Cover> }
+    unsafe extern "system" fn cb(hwnd: HWND, data: LPARAM) -> BOOL {
+        let probe = unsafe { &mut *(data.0 as *mut Probe) };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0 || !visible_app(hwnd)
+            || sable_core::win32::dock::monitor_rect_of(hwnd) != Some(probe.monitor) {
+            return BOOL(1);
+        }
+        let Some(f) = foreground_info(hwnd) else { return BOOL(1) };
+        if f.wallpaper || desktop_in_front(Some(&f)) { return BOOL(1); }
+        if f.is_game() && should_hide_for(Some(&f), probe.monitor, false) {
+            probe.cover = Some(Cover { hwnd: hwnd.0 as isize, game: true });
+        }
+        BOOL(0)
+    }
+    let mut probe = Probe { monitor, cover: None };
+    unsafe { let _ = EnumWindows(Some(cb), LPARAM(&mut probe as *mut Probe as isize)); }
+    probe.cover
 }
 
 /// Window `hwnd` still covers `monitor`.
 fn still_covers(hwnd: isize, monitor: RECT) -> bool {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+    visible_app(h) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+}
+
+/// A remembered game cannot be replaced by another display's foreground
+/// window during the hold interval, or revealed by aiming at the edge.
+fn retained_cover(previous: Option<Cover>, away: bool, keep_others: bool, hide_full: bool, game_mode: bool,
+                  covers: impl FnOnce(isize) -> bool) -> Option<Cover> {
+    let cover = previous?;
+    let keep = if cover.game { game_mode || hide_full } else { keep_others && hide_full };
+    (away && keep && covers(cover.hwnd)).then_some(cover)
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
@@ -437,7 +493,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 front_max
             };
             let fullscreen = should_hide_for(fg.as_ref(), d.monitor, d3d);
-            let video = fullscreen && fg.as_ref().is_some_and(|f| !f.game && !f.own_process);
+            let local_game = game_on(fg.as_ref(), d.monitor);
+            let video = fullscreen && !local_game;
             if video != st.video {
                 st.video = video;
                 if !send(Event::Video(i, video)) {
@@ -445,13 +502,23 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 }
             }
             // Only a maximized window hides it (no fullscreen app, no game): a long rest at the edge shows it.
-            let only_max = hide_max && front_max && !(hide_full && fullscreen) && !gaming;
+            let only_max = hide_max && front_max && !(hide_full && fullscreen) && !gaming && !local_game;
+            let away = elsewhere(fg.as_ref(), d.monitor);
+            if st.full.is_none() && away && (hide_full || game_mode) {
+                st.cover = game_cover_on(d.monitor);
+            }
+            st.cover = if fullscreen {
+                Some(Cover { hwnd: front.0 as isize, game: local_game })
+            } else {
+                retained_cover(st.cover, away, keep_others, hide_full, game_mode, |h| still_covers(h, d.monitor))
+            };
+            let background_game = away && st.cover.is_some_and(|c| c.game);
             let mut full = (hide_full && fullscreen) || (hide_max && front_max);
-            full |= gaming && (!keep_others || fg.as_ref().is_some_and(|f| f.monitor == d.monitor));
+            full |= background_game || (gaming && (!keep_others || local_game));
             // No foreground or a Sable Dock window in front is no switch away from the game: the dock stays behind it while
             // it still covers the screen, and another app must stay in front a moment (games flicker focus as they load).
             let real = fg.as_ref().is_some_and(|f| !f.own_process);
-            if full && real {
+            if full && real && !away {
                 st.hold_hwnd = front.0 as isize;
             }
             let (rule, switched) = (full, real || st.hold_hwnd == 0 || !still_covers(st.hold_hwnd, d.monitor));
@@ -461,29 +528,10 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             }
             // Settling after a switch: polled fast so the dock comes back on time.
             fast |= full && !rule && switched;
-            // Covered by a game on this screen while focus is on another one (`keep_others`).
-            let mut covered_elsewhere = false;
-            if keep_others && docks.len() > 1 {
-                if full {
-                    if real {
-                        st.cover = front.0 as isize;
-                    }
-                } else if st.cover != 0 && elsewhere(fg.as_ref(), d.monitor) && still_covers(st.cover, d.monitor) {
-                    full = true;
-                    covered_elsewhere = true;
-                } else {
-                    st.cover = 0;
-                }
-            } else {
-                st.cover = 0;
-            }
-            // Over a fullscreen app: a still cursor at the docked edge (no button down) shows the dock until the cursor
-            // leaves it, then it hides again. Always in « Mode jeu »: with the Windows taskbar hidden too, a game in a
-            // window otherwise left no taskbar at all (reported: « gamemode hides my taskbar and i cant get it back »). Not
-            // over a fullscreen game: aiming low brought the bar up mid-game (#73).
-            // No edge reveal over games any more (2026-12-13: nobody used it, and it brought the bar up mid-game): only a
-            // screen whose game is not in front (focus on another screen) gets its bar back at the edge.
-            if full && ((reveal && covered_elsewhere) || only_max) {
+            // Regular fullscreen apps retain their optional edge reveal. A game never does.
+            let background_video = !full && away && st.cover.is_some_and(|c| !c.game);
+            full |= background_video;
+            if full && !background_game && ((reveal && background_video) || only_max) {
                 if let Some(c) = cursor {
                     let margin = (AUTO_HIDE_MARGIN * d.scale).round() as i32;
                     let at_edge = d.touches_reveal_edge(c, edge);
@@ -632,6 +680,33 @@ mod tests {
         assert!(elsewhere(Some(&fg("Chrome_WidgetWin_1", small, false)), other));
         assert!(elsewhere(Some(&fg("WorkerW", mon, false)), mon) && elsewhere(None, mon));
         assert!(!elsewhere(Some(&fg("Chrome_WidgetWin_1", small, false)), mon));
+    }
+
+    #[test]
+    fn game_coverage_stays_on_its_monitor_across_focus_changes() {
+        let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let other = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let game = fg("VALORANTUnrealWindow", m, true);
+        let editor = ForegroundInfo { monitor: other, ..fg("Editor", other, true) };
+        assert!(game_on(Some(&game), m));
+        assert!(!game_on(Some(&game), other));
+        assert!(!game_on(Some(&editor), other));
+        let cover = Some(Cover { hwnd: 41, game: true });
+        for keep_others in [false, true] {
+            for (hide_full, game_mode) in [(true, false), (false, true), (true, true)] {
+                for f in [Some(&editor), None, Some(&ForegroundInfo { own_process: true, ..game.clone() })] {
+                    let held = retained_cover(cover, elsewhere(f, m), keep_others, hide_full, game_mode, |h| h == 41);
+                    assert_eq!(held, cover);
+                }
+            }
+        }
+        // A real same-screen switch, a minimized game or disabled rules releases the dock.
+        assert_eq!(retained_cover(cover, false, true, true, true, |_| true), None);
+        assert_eq!(retained_cover(cover, true, true, true, true, |_| false), None);
+        assert_eq!(retained_cover(cover, true, true, false, false, |_| true), None);
+        let movie = Some(Cover { hwnd: 42, game: false });
+        assert_eq!(retained_cover(movie, true, true, true, false, |_| true), movie);
+        assert_eq!(retained_cover(movie, true, false, true, true, |_| true), None);
     }
 
     #[test]

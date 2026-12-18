@@ -3235,6 +3235,26 @@ impl Dock {
         self.menu.take().is_some() || had || flyout || tray || changed
     }
 
+    /// Release this monitor's input immediately. Normal dismissals keep their
+    /// closing animation, but a suspended window must not retain a partial frame.
+    pub fn dismiss_for_fullscreen(&mut self) {
+        self.dismiss();
+        self.cursor = (-1.0e4, -1.0e4);
+        self.widgets.dismiss_for_fullscreen(self.cursor);
+        self.pin_slot = None;
+        self.lure = None;
+        self.hover_app = None;
+        self.preview_stale = false;
+        self.label = 0.0;
+        self.label_app = None;
+        self.swallow = false;
+        self.shift = false;
+        self.last_modified_click = None;
+        self.last_tray_click = None;
+        self.pending_cmd = None;
+        self.pending_acts.clear();
+    }
+
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
         let to = drag::target(
             &(0..self.apps.len()).map(|i| self.layout.get(Node::App(i)).map_or(0.0, |p| p.x + p.w / 2.0 - self.layout.width / 2.0)).collect::<Vec<_>>(),
@@ -3995,6 +4015,64 @@ mod tests {
         let control = ModifiedAppClick { modifiers: (true, false), double_click_time: Duration::from_secs(2), double_click_radius: [2.0; 2] };
         d.pointer_down(Button::Left, p, Some(control));
         assert_eq!(d.pointer_up(Button::Left, p, &mut Fixed, 1.0), Some(Command::Activate(7)));
+    }
+
+    #[test]
+    fn fullscreen_dismissal_drops_open_and_fading_start_or_search_before_the_next_frame() {
+        for search in [false, true] {
+            for closing in [false, true] {
+                let mut d = dock(Lang::En);
+                d.set_window(1920.0, 1080.0);
+                if search {
+                    d.reload_layout(vec![Item { instance: "search-test".into(), widget: "search".into(), span: Span::One }]);
+                    d.frame(0.05, &mut Fixed, 1.0);
+                    assert!(d.toggle_search());
+                } else {
+                    assert!(d.toggle_start());
+                }
+                let rect = [80.0, 20.0, 480.0, 500.0];
+                let f = d.widgets.flyout.as_mut().unwrap();
+                f.rect = rect;
+                f.alpha = 0.45;
+                d.widgets.card = Some((rect, 0.45));
+                d.widgets.glass.shown = 0.6;
+                if closing {
+                    assert!(d.dismiss());
+                    assert!(d.widgets.flyout.as_ref().unwrap().closing);
+                }
+                d.widgets.input.keys.push(KeyIn::Enter);
+                d.widgets.input.kb_focus = Some(1);
+                d.widgets.input.kb_activate = true;
+                d.widgets.input.active = Some(5);
+                d.widgets.input.down = true;
+                assert!(d.holds());
+                d.dismiss_for_fullscreen();
+                assert!(!d.holds() && !d.widgets.wants_focus());
+                assert!(d.widgets.flyout.is_none() && d.widgets.card.is_none());
+                assert_eq!(d.widgets.glass.shown, 0.0);
+                assert!(d.widgets.input.kb_focus.is_none() && !d.widgets.input.acted() && !d.widgets.input.down);
+                assert!(d.shape().2.is_empty());
+                let frame = d.frame(0.016, &mut Fixed, 1.0);
+                assert!(!frame.focus && frame.cards.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn fullscreen_dismissal_cancels_drag_but_keeps_new_apps_and_other_monitors_menu() {
+        let mut game = dock(Lang::En);
+        let mut other = dock(Lang::En);
+        assert!(other.toggle_start());
+        game.drag = Some(Drag { from: 0, grab: 0.0, x: 0.0 });
+        game.preview_pin(Some(1));
+        game.widgets.input.pointer_down(Button::Left, (32.0, 8.0));
+        game.widgets.input.pointer_up(Button::Left, (32.0, 8.0));
+        assert!(game.set_apps(vec![app("fresh", &[])]).is_empty());
+        game.dismiss_for_fullscreen();
+        assert!(!game.holds());
+        assert!(game.pending.is_none() && game.widgets.input.press_at.is_none() && !game.widgets.input.acted());
+        assert_eq!(game.apps[0].id, "fresh");
+        assert!(other.widgets.menu_open() && other.holds());
     }
 
     #[test]

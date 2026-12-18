@@ -4,7 +4,7 @@
 
 A compact liquid-glass dock for Windows with a local view of your coding activity. Pin apps, manage windows, launch games, and see Codex and Claude Code token counts without connecting a provider account.
 
-**1.0.3 · Windows x64 · Native Rust and Direct3D 12**
+**1.0.4 · Windows x64 · Native Rust and Direct3D 12**
 
 ## First run
 
@@ -14,6 +14,10 @@ A compact liquid-glass dock for Windows with a local view of your coding activit
 4. Click either tile for input, output, cache reads and cache writes. The first scan can take a while. The dock stays usable during the scan.
 
 **Press Ctrl + Alt + Shift + R to bring back the Windows taskbar.** You can also run `.\sable-dock.exe --quit` from its folder. A second copy of the same executable watches for crashes and restores the taskbar. The optional Windows key and Alt+Tab handler also runs from this executable under the current user.
+
+## Fullscreen games
+
+With Game Mode enabled, Sable Dock closes Start, search and previews on the game's display. Moving the pointer to the edge or pressing the Windows key there won't bring the dock back over a fullscreen game. Enable the option to keep other screens available if you want to use a dock on a second monitor during play. A minimized game releases its display.
 
 ## Matching glass on multiple displays
 

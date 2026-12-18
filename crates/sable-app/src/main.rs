@@ -732,8 +732,6 @@ struct Bar {
     /// Hidden behind a fullscreen app on its monitor / slid away by auto-hide.
     full: bool,
     auto_hidden: bool,
-    /// Shown over a fullscreen app for the Sable Dock menu (Windows key); hidden again once nothing holds it.
-    peek: bool,
     /// Live DWM thumbnails registered for its preview card.
     thumbs: Vec<(i64, [f32; 4])>,
     /// A hover delay ends then: draw again.
@@ -779,7 +777,28 @@ impl Bar {
     }
 
     fn visible(&self) -> bool {
-        (!self.full || self.peek) && !self.auto_hidden
+        !self.full && !self.auto_hidden
+    }
+
+    /// Hotkeys can arrive between watcher polls. Never raise or focus a dock
+    /// over the game just because the previous poll saw a different window.
+    fn blocked_now(&self) -> bool {
+        let settings = &self.dock.settings;
+        self.full || watch::blocks_dock_now(self.monitor_rect, settings.hide_on_fullscreen, settings.game_mode)
+    }
+
+    fn dismiss_for_fullscreen(&mut self, index: usize, watch: &watch::Watch) {
+        self.hide();
+        self.focus_at = None;
+        self.focused = false;
+        self.shared.keyboard.store(false, Ordering::Relaxed);
+        overlay::set_focusable(self.hwnd, false);
+        self.dock.dismiss_for_fullscreen();
+        self.card_area = None;
+        self.wake_at = None;
+        self.last_scene = None;
+        self.dirty = true;
+        self.sync_hit(index, watch);
     }
 
     fn redraw(&self) {
@@ -860,6 +879,7 @@ impl Bar {
     }
 
     fn show(&mut self) {
+        if !self.visible() { return; }
         if !self.shown || !overlay::is_visible(self.hwnd) {
             // A fullscreen game can deny desktop duplication on another output, too.
             // Draw the theme immediately. Replace it in place once capture succeeds.
@@ -1196,6 +1216,13 @@ impl Bar {
             // mode on the UI thread.
             file_drag::accept(self.hwnd, true);
         }
+        // A held Win key or a queued frame must not reclaim keyboard focus
+        // after the player switches back to a game.
+        if frame.focus && (!self.focused || (self.focus_at.is_some_and(|t| t.elapsed() < FOCUS_SETTLE) && !overlay::has_keyboard(self.hwnd)))
+            && self.blocked_now() {
+            self.dismiss_for_fullscreen(index, watch);
+            return true;
+        }
         if frame.focus != self.focused {
             self.focused = frame.focus;
             self.shared.keyboard.store(frame.focus, Ordering::Relaxed);
@@ -1212,14 +1239,6 @@ impl Bar {
             self.layout(self.base);
         }
         self.sync_hit(index, watch);
-        if self.peek && !self.dock.holds() {
-            // The menu opened over a fullscreen app closed: back behind it.
-            self.peek = false;
-            if self.full {
-                self.hide();
-                return true;
-            }
-        }
         self.sync_thumbs();
         self.wake_at = frame.wake.map(|w| now + Duration::from_secs_f32(w));
         if settling {
@@ -1928,9 +1947,8 @@ impl App {
             last_frame: None,
             shown: false,
             // Rebuilt while a game is in front (it switched resolution): born hidden, never flashed over it.
-            full: self.settings.hide_on_fullscreen && watch::fullscreen_in_front(full),
+            full: watch::blocks_dock_now(full, self.settings.hide_on_fullscreen, self.settings.game_mode),
             auto_hidden: false,
-            peek: false,
             thumbs: Vec::new(),
             wake_at: None,
             made: Instant::now(),
@@ -2141,22 +2159,24 @@ impl App {
         win_key::answered(press);
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.win_target_open()).collect();
         if open.is_empty() {
-            let Some(bar) = self.bars.first_mut() else { return };
-            // Over a fullscreen game the bar stays behind it: the press opens Windows' Start, a real switch away.
-            if bar.full && watch::fullscreen_in_front(bar.monitor_rect) {
-                win_key::open_native_start();
+            let idx = self.bar_under_cursor();
+            let Some(bar) = self.bars.get_mut(idx) else { return };
+            if bar.blocked_now() {
+                // Keep native Start available for ordinary fullscreen video.
+                // A lone Win press on the game screen must not open either menu.
+                if !watch::blocks_dock_now(bar.monitor_rect, false, true) {
+                    win_key::open_native_start();
+                }
                 return;
             }
             bar.dock.toggle_win_key();
-            // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a
-            // fullscreen app shows over it until the menu closes (`peek`).
+            // An ordinary auto-hidden bar comes back immediately.
             bar.auto_hidden = false;
             bar.dock.set_hidden(false);
-            bar.peek = bar.full;
             bar.show();
-            bar.sync_hit(0, &self.watch);
+            bar.sync_hit(idx, &self.watch);
             // Else it still believes the bar slid away, and never hides it again.
-            self.watch.update(0, |d| d.revealed = true);
+            self.watch.update(idx, |d| d.revealed = true);
             bar.redraw();
             return;
         }
@@ -2186,10 +2206,10 @@ impl App {
         if open.is_empty() {
             let idx = self.bar_under_cursor();
             let Some(bar) = self.bars.get_mut(idx) else { return };
+            if bar.blocked_now() { return; }
             bar.dock.toggle_search();
             bar.auto_hidden = false;
             bar.dock.set_hidden(false);
-            bar.peek = bar.full;
             bar.show();
             bar.sync_hit(idx, &self.watch);
             self.watch.update(idx, |d| d.revealed = true);
@@ -2508,8 +2528,7 @@ impl App {
                 let Some(bar) = self.bars.get_mut(i).filter(|b| b.hwnd.0 as isize == hwnd) else { return };
                 bar.full = full;
                 if full {
-                    bar.dock.dismiss();
-                    bar.hide();
+                    bar.dismiss_for_fullscreen(i, &self.watch);
                 } else if !bar.auto_hidden {
                     bar.show();
                 }
@@ -2736,9 +2755,8 @@ impl App {
     fn sync_watch(&self) {
         let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
         let s = &self.settings;
-        // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens && s.dock_all_monitors;
-        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, hide_on_maximized: s.hide_on_maximized, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: keep_others, keep_others, adaptive_keep_stretched: s.adaptive_keep_stretched, adaptive_split_stretch: s.adaptive_split_stretch };
+        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, hide_on_maximized: s.hide_on_maximized, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: s.fullscreen_dwell_reveal, keep_others, adaptive_keep_stretched: s.adaptive_keep_stretched, adaptive_split_stretch: s.adaptive_split_stretch };
         self.watch.set_docks(docks, rules);
     }
 
@@ -3310,7 +3328,7 @@ impl App {
         }
         for i in order {
             // Never over a fullscreen app or a game on that screen.
-            if self.bars[i].full {
+            if self.bars[i].blocked_now() {
                 continue;
             }
             let (found, opened_now, acts) = self.bars[i].dock.widgets.ensure_widget_open("hidden-tray");
@@ -3649,6 +3667,7 @@ impl App {
             self.seed_bars(data);
             for i in menus {
                 if let Some(bar) = self.bars.get_mut(i) {
+                    if bar.blocked_now() { continue; }
                     bar.dock.toggle_start();
                     bar.sync_hit(i, &self.watch);
                     bar.redraw();
@@ -3687,7 +3706,7 @@ impl App {
                 }
             }
             // With a bar per screen, a screen's own edge may have moved: the watcher always hears it.
-            if style_changed || new.bars_per_screen || (new.auto_hide_dock, new.hide_on_fullscreen, new.hide_on_maximized, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.adaptive_keep_stretched, new.adaptive_split_stretch) != (old.auto_hide_dock, old.hide_on_fullscreen, old.hide_on_maximized, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.adaptive_keep_stretched, old.adaptive_split_stretch) {
+            if style_changed || new.bars_per_screen || new.fullscreen_dwell_reveal != old.fullscreen_dwell_reveal || (new.auto_hide_dock, new.hide_on_fullscreen, new.hide_on_maximized, new.game_mode, new.keep_other_screens, new.desktop_only, &new.position, new.adaptive_keep_stretched, new.adaptive_split_stretch) != (old.auto_hide_dock, old.hide_on_fullscreen, old.hide_on_maximized, old.game_mode, old.keep_other_screens, old.desktop_only, &old.position, old.adaptive_keep_stretched, old.adaptive_split_stretch) {
                 // A dock slid away while auto-hide goes off comes back now (desktop-only: the watcher decides).
                 if !new.auto_hide_dock && !new.desktop_only {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
@@ -4212,7 +4231,7 @@ impl ApplicationHandler<UserEvent> for App {
                     x >= r.left && x < r.right && y >= r.top && y < r.bottom
                 });
                 let Some(bar) = self.bars.get_mut(i) else { return };
-                if (self.tray_preview || on_widgets) && bar.dock.widgets.open_widget_id() == Some("hidden-tray") && in_settings && !key_down(VK_ESCAPE.0) {
+                if (self.tray_preview || on_widgets) && bar.dock.widgets.open_widget_id() == Some("hidden-tray") && in_settings && !key_down(VK_ESCAPE.0) && !bar.blocked_now() {
                     overlay::show_no_activate(bar.hwnd);
                     return;
                 }
@@ -4945,8 +4964,8 @@ impl ApplicationHandler<UserEvent> for App {
                 sable_core::perf::log(&format!("bar widgets={}", shown.join(",")));
                 for b in &self.bars {
                     sable_core::perf::log(&format!(
-                        "bar {} shown={} visible={} auto_hidden={} full={} peek={} frame={}x{} capture_rect={:?} hidden_anim={:.2} matched={} lum={:.2} tint={:?}",
-                        b.label, b.shown, b.visible(), b.auto_hidden, b.full, b.peek, b.frame_size.0, b.frame_size.1, b.capture_rect, b.dock.slide_amount(),
+                        "bar {} shown={} visible={} auto_hidden={} full={} frame={}x{} capture_rect={:?} hidden_anim={:.2} matched={} lum={:.2} tint={:?}",
+                        b.label, b.shown, b.visible(), b.auto_hidden, b.full, b.frame_size.0, b.frame_size.1, b.capture_rect, b.dock.slide_amount(),
                         b.dock.settings.matched_glass(), b.lum, b.look().ambient[0]
                     ));
                 }

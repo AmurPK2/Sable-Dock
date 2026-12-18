@@ -128,6 +128,14 @@ pub struct ForegroundInfo {
     pub wallpaper: bool,
 }
 
+impl ForegroundInfo {
+    /// The game window class remains available when Windows denies access
+    /// to an elevated process's image path. Riot's launcher uses a different class.
+    pub fn is_game(&self) -> bool {
+        self.game || self.class.eq_ignore_ascii_case("VALORANTUnrealWindow")
+    }
+}
+
 /// Pure decision: hide the dock **only** while the *current* foreground window is a fullscreen
 /// (exclusive or borderless) app on the dock's monitor. A game running in the background never
 /// keeps the dock hidden: the moment Alt+Tab / Win / a click moves the foreground elsewhere this
@@ -138,15 +146,18 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
     if fg.own_process || fg.wallpaper || SHELL_CLASSES.contains(&fg.class.as_str()) || fg.monitor != dock_monitor {
         return false;
     }
-    let covers = fg.rect.left <= fg.monitor.left
-        && fg.rect.top <= fg.monitor.top
-        && fg.rect.right >= fg.monitor.right
-        && fg.rect.bottom >= fg.monitor.bottom;
+    // A borderless game's bounds can round a pixel or two inward during
+    // a display-mode change. Keep exact geometry for ordinary applications.
+    let margin = if fg.is_game() { 2 } else { 0 };
+    let covers = fg.rect.left <= fg.monitor.left + margin
+        && fg.rect.top <= fg.monitor.top + margin
+        && fg.rect.right >= fg.monitor.right - margin
+        && fg.rect.bottom >= fg.monitor.bottom - margin;
     if !covers {
         return false;
     }
     // A game covering its screen is fullscreen whatever its frame styles (windowed fullscreen that keeps a caption).
-    if fg.game {
+    if fg.is_game() {
         return true;
     }
     // With a hidden taskbar a *maximized* app window also covers the whole monitor, even while a
@@ -620,6 +631,17 @@ mod fullscreen_tests {
     fn win(rect: RECT, zoomed: bool, caption: bool, frame: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         ForegroundInfo { class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false }
+    }
+
+    #[test]
+    fn elevated_valorant_uses_its_window_class_on_its_own_monitor() {
+        let mut w = win(RECT { left: 1, top: 2, right: 1919, bottom: 1079 }, true, true, true);
+        assert!(!should_hide_for(Some(&w), w.monitor, true));
+        w.class = "VALORANTUnrealWindow".into();
+        assert!(w.is_game() && should_hide_for(Some(&w), w.monitor, false));
+        assert!(!should_hide_for(Some(&w), RECT { left: -1920, right: 0, ..w.monitor }, true));
+        w.rect.top = 64;
+        assert!(!should_hide_for(Some(&w), w.monitor, true));
     }
 
     #[test]

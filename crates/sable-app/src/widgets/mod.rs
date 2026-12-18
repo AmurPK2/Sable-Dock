@@ -610,6 +610,16 @@ impl Widgets {
         }
     }
 
+    /// A hidden dock won't paint another frame to complete a fade or consume
+    /// input. Discard the transient card and its input before suspending it.
+    pub fn dismiss_for_fullscreen(&mut self, cursor: (f32, f32)) {
+        self.flyout = None;
+        self.card = None;
+        self.glass = ui::CardGlass::default();
+        self.pending.clear();
+        self.input = Input { cursor, anim: std::mem::take(&mut self.input.anim), ..Input::default() };
+    }
+
     fn toggle(&mut self, i: usize, has_flyout: bool, acts: &mut Vec<Act>) {
         if self.open_index() == Some(i) {
             self.close();
