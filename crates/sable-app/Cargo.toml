@@ -1,0 +1,38 @@
+[package]
+name = "sable-app"
+description = "Sable Dock, an offline desktop dock for Windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors = ["Sable Dock contributors"]
+
+[[bin]]
+name = "sable-dock"
+path = "src/main.rs"
+
+[build-dependencies]
+# Compile the Sable Dock icon, manifest and version info with the Windows SDK's rc.exe.
+embed-resource = "3.0.12"
+
+[dependencies]
+lru = { version = "0.16", default-features = false }
+sable-core = { path = "../sable-core" }
+sable-render = { path = "../sable-render" }
+winit = "0.30"
+windows.workspace = true
+serde_json.workspace = true
+pollster = "1"
+parking_lot.workspace = true
+# App icons (PNG from sable-core's icon cache) and the custom Start button picture (PNG / JPG / GIF / WebP).
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "ico"] }
+serde.workspace = true
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+# Background tasks use a single-thread runtime with timers.
+tokio = { version = "1.54.1", features = ["rt", "time"] }
+# Album art arrives as a data URL (already a sable-core dependency).
+base64 = "0.23.1"
+# Rasterize SVG glyphs at the requested size.
+resvg = { version = "0.50.0", default-features = false }
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
+accesskit = "0.25.2"

@@ -1,0 +1,24 @@
+[package]
+name = "sable-core"
+description = "Sable Dock local storage, widgets and Windows integration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+windows.workspace = true
+windows-core.workspace = true
+windows-collections.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+pinyin = { version = "0.11", default-features = false, features = ["plain", "heteronym"] }
+rusqlite = { version = "0.42.0", features = ["bundled"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10.4"
+base64 = "0.23.1"
+# Same build as src-tauri's (HICON -> PNG in apps_enum).
+image = { version = "0.25.10", default-features = false, features = ["png", "bmp"] }
+tokio = { version = "1.54.1", features = ["rt", "time"] }

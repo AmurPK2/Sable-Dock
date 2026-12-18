@@ -1,0 +1,13 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-linecap="round">
+  <defs>
+    <linearGradient id="edge" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".91"/>
+      <stop offset=".53" stop-color="#d8ecfa" stop-opacity=".58"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".84"/>
+    </linearGradient>
+    <path id="s" d="M16.4 6.2H10C5.2 6.2 5.2 12 9.9 12 M14.1 12C18.8 12 18.8 17.8 14 17.8H7.6"/>
+  </defs>
+  <use xlink:href="#s" stroke="#0f1823" stroke-width="2.8" opacity=".34" transform="translate(0 .32)"/>
+  <use xlink:href="#s" stroke="url(#edge)" stroke-width="2.05"/>
+  <use xlink:href="#s" stroke="#ffffff" stroke-width=".48" opacity=".62" transform="translate(0 -.61)"/>
+</svg>

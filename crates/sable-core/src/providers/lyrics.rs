@@ -1,0 +1,119 @@
+//! Use an existing local lyrics cache only.
+pub type Line = (i64, String);
+
+pub async fn fetch_for(source: &str, artist: &str, title: &str, album: &str, duration_ms: i64) -> Result<Vec<Line>, String> {
+    if super::spotifast::is_spotifast_aumid(source) {
+        return Ok(super::spotifast::cached_lyrics(None, artist, title, album, duration_ms).unwrap_or_default());
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(test)]
+/// The synced lyrics of the best hit: the closest duration (within 5 s when the player gave one), the same album
+/// breaking ties.
+fn pick<'a>(hits: &'a [serde_json::Value], album: &str, duration_s: i64) -> Option<&'a str> {
+    hits.iter()
+        .filter_map(|h| {
+            let lrc = h.get("syncedLyrics")?.as_str().filter(|s| !s.trim().is_empty())?;
+            let d = h.get("duration").and_then(|d| d.as_f64()).map_or(i64::MAX / 4, |d| (d.round() as i64 - duration_s).abs());
+            if duration_s > 0 && d > 5 {
+                return None;
+            }
+            let other_album = !album.is_empty() && h.get("albumName").and_then(|a| a.as_str()).is_none_or(|a| !a.eq_ignore_ascii_case(album));
+            Some(((if duration_s > 0 { d } else { 0 }, other_album), lrc))
+        })
+        .min_by_key(|(k, _)| *k)
+        .map(|(_, lrc)| lrc)
+}
+
+/// `[mm:ss.xx] text` lines (several stamps on one line allowed), sorted by time; metadata tags (`[ar:…]`) skipped.
+pub fn parse_lrc(src: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    for raw in src.lines() {
+        let mut rest = raw.trim();
+        let mut stamps = Vec::new();
+        while let Some(body) = rest.strip_prefix('[') {
+            let Some(end) = body.find(']') else { break };
+            match stamp(&body[..end]) {
+                Some(ms) => stamps.push(ms),
+                None => break,
+            }
+            rest = &body[end + 1..];
+        }
+        let text = rest.trim().to_string();
+        out.extend(stamps.into_iter().map(|ms| (ms, text.clone())));
+    }
+    out.sort_by_key(|l| l.0);
+    out
+}
+
+fn stamp(s: &str) -> Option<i64> {
+    let (m, sec) = s.split_once(':')?;
+    let m: i64 = m.trim().parse().ok()?;
+    let sec: f64 = sec.trim().parse().ok()?;
+    (sec >= 0.0).then(|| m * 60_000 + (sec * 1000.0).round() as i64)
+}
+
+/// The line showing at `ms`: the last one started, None before the first.
+pub fn current(lines: &[Line], ms: i64) -> Option<usize> {
+    lines.partition_point(|l| l.0 <= ms).checked_sub(1)
+}
+
+/// How much of line `i` is lit at `ms`, 0..1 (the karaoke fill). LRCLIB times lines, not words, so nothing is
+/// guessed inside a line: like Liner without word timing, a line lights up whole the moment it starts (any estimated
+/// sweep drifts off the voice). A source with word stamps would fill word by word here.
+pub fn sung(lines: &[Line], i: usize, ms: i64) -> f32 {
+    lines.get(i).map_or(0.0, |l| if ms >= l.0 { 1.0 } else { 0.0 })
+}
+
+/// How far `ms` is through line `i`'s time on screen, 0..1 (up to the next line; 4 s for the last): what a line too
+/// wide for its card scrolls with.
+pub fn progress(lines: &[Line], i: usize, ms: i64) -> f32 {
+    let Some(start) = lines.get(i).map(|l| l.0) else { return 0.0 };
+    let end = lines.get(i + 1).map_or(start + 4000, |n| n.0);
+    if end <= start {
+        return 1.0;
+    }
+    ((ms - start) as f32 / (end - start) as f32).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_lights_up_whole_when_it_starts() {
+        let lines = vec![(1000, "on est la".to_string()), (3000, "b".to_string())];
+        assert_eq!(sung(&lines, 0, 999), 0.0);
+        assert_eq!(sung(&lines, 0, 1000), 1.0);
+        assert_eq!(sung(&lines, 5, 0), 0.0);
+        assert_eq!(progress(&lines, 0, 2000), 0.5);
+        assert_eq!(progress(&lines, 1, 5000), 0.5);
+    }
+
+    #[test]
+    fn lrc_lines_are_timed_sorted_and_tags_skipped() {
+        let lines = parse_lrc("[ar:Someone]\n[00:12.50] Second\n[00:01.00][01:00.00] Twice\n[00:05.20]\nno stamp");
+        assert_eq!(lines, vec![(1000, "Twice".into()), (5200, String::new()), (12500, "Second".into()), (60000, "Twice".into())]);
+    }
+
+    #[test]
+    fn the_closest_duration_with_synced_lyrics_wins() {
+        let hits: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"duration":200,"syncedLyrics":"[00:01.00]far"},{"duration":181,"albumName":"X","syncedLyrics":"[00:01.00]near"},
+                {"duration":180,"syncedLyrics":null},{"duration":179,"albumName":"Y","syncedLyrics":"[00:01.00]same"}]"#,
+        )
+        .unwrap();
+        assert_eq!(pick(&hits, "Y", 180), Some("[00:01.00]same"));
+        assert_eq!(pick(&hits, "", 150), None, "nothing within 5 s");
+    }
+
+    #[test]
+    fn the_current_line_is_the_last_one_started() {
+        let lines = parse_lrc("[00:01.00]a\n[00:05.00]b");
+        assert_eq!(current(&lines, 500), None);
+        assert_eq!(current(&lines, 1000), Some(0));
+        assert_eq!(current(&lines, 4999), Some(0));
+        assert_eq!(current(&lines, 9000), Some(1));
+    }
+}
