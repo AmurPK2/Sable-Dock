@@ -108,7 +108,9 @@ fn fit_square(img: &RgbaImage, n: u32, filter: FilterType) -> RgbaImage {
 
 pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    if img.width() == 0 || img.height() == 0 {
+    // Some shell extracts decode as a valid, entirely transparent bitmap.
+    // Let the loader try its next source before occupying an atlas layer.
+    if !img.pixels().any(|p| p[3] != 0) {
         return None;
     }
     // Premultiplied before filtering: transparent pixels never bleed their colour into the edge.
@@ -198,6 +200,27 @@ impl Layers {
     /// True the first time a key is seen: the caller asks the loader for it.
     pub fn should_load(&mut self, key: &str) -> bool {
         !self.slots.contains_key(key) && self.asked.insert(key.to_string())
+    }
+
+    /// Keep the visible keys hot and request missing layers. If a frame wants more
+    /// than fits, choose a stable set so each upload cannot evict the next request.
+    pub fn visible_icons<'a>(&mut self, keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+        let cap = self.cap as usize;
+        let crowded = keys.size_hint().1.is_none_or(|n| n > cap);
+        let mut seen = HashSet::new();
+        let mut load = Vec::new();
+        for key in keys {
+            if key.is_empty() || (crowded && !seen.insert(key)) {
+                continue;
+            }
+            if self.get(key).is_none() && self.should_load(key) {
+                load.push(key.to_owned());
+            }
+            if crowded && seen.len() == cap {
+                break;
+            }
+        }
+        load
     }
 
     /// Do not populate unrelated windows when a shared decode completes.
@@ -427,6 +450,26 @@ mod tests {
         let mut out = Vec::new();
         RgbaImage::from_pixel(w, h, image::Rgba(px)).write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
         out
+    }
+
+    #[test]
+    fn fully_transparent_icons_are_unusable_but_translucent_icons_are_valid() {
+        assert!(icon_mips(&png(8, 8, [255, 10, 30, 0])).is_none());
+        assert!(icon_mips(&png(8, 8, [0, 0, 0, 80])).is_some());
+    }
+
+    #[test]
+    fn visible_icons_respect_capacity_and_do_not_requeue_inflight_loads() {
+        let mut layers = Layers::with_cap(2);
+        let frame = || ["", "a", "a", "b", "c"].into_iter();
+        assert_eq!(layers.visible_icons(frame()), ["a", "b"]);
+        assert!(layers.visible_icons(frame()).is_empty());
+        layers.assign("a");
+        layers.assign("b");
+        assert!(layers.visible_icons(frame()).is_empty());
+        assert_eq!(layers.visible_icons(["b", "c"].into_iter()), ["c"]);
+        layers.assign("c");
+        assert_eq!(layers.visible_icons(frame()), ["a"]);
     }
 
     #[test]

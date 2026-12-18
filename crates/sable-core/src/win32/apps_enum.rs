@@ -870,7 +870,7 @@ pub fn list_apps() -> Vec<AppEntry> {
             id: pin.target.clone(),
             name: pin.name,
             exe_path: pin.exe,
-            icon_key: pin.icon_key,
+            icon_key: if pin.icon_key.trim().is_empty() { pin.target.clone() } else { pin.icon_key },
             launch_path: Some(pin.target.clone()),
             pinned_path: Some(pin.target),
             windows,
@@ -917,9 +917,9 @@ pub fn list_apps() -> Vec<AppEntry> {
             None => (
                 display_name(&first.exe, &first.title),
                 match (&first.aumid, first.exe.is_empty()) {
-                    (Some(aumid), _) => format!("{}{aumid}", APPS_FOLDER_PREFIX),
-                    (None, true) => format!("hwnd:{}", first.hwnd.0 as i64),
-                    (None, false) => first.exe.clone(),
+                    (Some(aumid), empty) if empty || is_packaged_exe(&first.exe) => format!("{}{aumid}", APPS_FOLDER_PREFIX),
+                    (_, true) => format!("hwnd:{}", first.hwnd.0 as i64),
+                    (_, false) => first.exe.clone(),
                 },
                 match &first.aumid {
                     // A packaged exe does not start from its path: pinned that way, the click did nothing (#181).
@@ -1223,7 +1223,87 @@ fn extract_link_resource(file: &str, index: i32) -> Option<Vec<u8>> {
     let mut icon = HICON::default();
     let status = unsafe { SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, ICON_PX as u32) };
     if status.is_err() || icon.is_invalid() { return None; }
-    owned_icon_png(icon)
+    owned_icon_png(icon).filter(|png| cached_png(png))
+}
+
+/// Resolve a single local directory junction for the icon only. Stop before
+/// crossing it, inspect the link itself, and validate the replacement path
+/// from its drive root. Cloud placeholders, shares and chained links stay out.
+fn junction_icon(file: &str) -> Option<String> {
+    use std::os::windows::fs::MetadataExt;
+    let path = file.replace('/', "\\");
+    if !super::app_search::is_local_path(&path) || path.len() < 4 || path[3..].contains([':', '\0']) {
+        return None;
+    }
+    let mut current = PathBuf::from(&path[..3]);
+    if !local_disk_path(current.to_str()?) { return None; }
+    let mut parts = path[3..].split('\\').peekable();
+    while let Some(name) = parts.next() {
+        if name.is_empty() || name.ends_with(['.', ' ']) { return None; }
+        current.push(name);
+        let attrs = current.symlink_metadata().ok()?.file_attributes();
+        if attrs & (0x1000 | 0x40000 | 0x400000) != 0 { return None; }
+        if attrs & 0x400 == 0 { continue; }
+        if attrs & 0x10 == 0 || parts.peek().is_none() { return None; }
+        let target = std::fs::read_link(&current).ok()?;
+        let target = target.to_str()?;
+        let target = target.strip_prefix(r"\\?\").unwrap_or(target);
+        if !super::app_search::is_local_path(target) || target.len() < 3 { return None; }
+        let mut result = target.to_owned();
+        for remaining in parts {
+            if remaining.is_empty() || remaining.ends_with(['.', ' ']) { return None; }
+            if !result.ends_with('\\') { result.push('\\'); }
+            result.push_str(remaining);
+        }
+        return shell_link_resource(&result).then_some(result);
+    }
+    None
+}
+
+/// An updater may leave a pin pointing to a retired Versions\version-<hex>
+/// folder. Only consider the same executable in local sibling builds.
+fn upgraded_icon(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    let exe = path.file_name()?;
+    if !path.extension()?.eq_ignore_ascii_case("exe") { return None; }
+    let version = |name: &str| name.strip_prefix("version-").is_some_and(|id| {
+        (8..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_hexdigit())
+    });
+    let old = path.parent()?;
+    let root = old.parent()?;
+    if !version(old.file_name()?.to_str()?) || !root.file_name()?.eq_ignore_ascii_case("Versions")
+        || !local_disk_path(root.to_str()?) { return None; }
+    std::fs::read_dir(root).ok()?.flatten().take(256)
+        .filter(|entry| entry.file_name().to_str().is_some_and(version))
+        .filter_map(|entry| {
+            let candidate = entry.path().join(exe);
+            if !shell_link_resource(candidate.to_str()?) { return None; }
+            let modified = candidate.metadata().ok()?.modified().ok()?;
+            Some((modified, candidate.to_str()?.to_owned()))
+        })
+        .max_by_key(|(t, _)| *t).map(|(_, path)| path)
+}
+
+fn alternate_link_icon(link: &Shortcut) -> Option<Vec<u8>> {
+    if let Some((file, index)) = &link.icon {
+        let validated = shell_link_resource(file).then(|| file.clone()).or_else(|| junction_icon(file));
+        if let Some(bytes) = validated.and_then(|file| extract_link_resource(&file, *index)) { return Some(bytes); }
+    }
+    if let Some(file) = junction_icon(&link.target).or_else(|| upgraded_icon(&link.target)) {
+        return extract_link_resource(&file, 0).or_else(|| shell_image_png(&file));
+    }
+    // Epic installs an editor logo with the launcher even if an older
+    // editor build that created the Start shortcut has been removed.
+    if link.target.to_ascii_lowercase().ends_with(r"\engine\binaries\win64\unrealeditor.exe") {
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(base) = std::env::var_os(var) else { continue };
+            let logo = PathBuf::from(base).join(r"Epic Games\Launcher\Portal\Content\New UI\UE\UnrealEngine_logo_192x192.png");
+            if local_disk_path(logo.to_str()?) && logo.metadata().is_ok_and(|m| m.len() <= 1024 * 1024) {
+                if let Some(bytes) = std::fs::read(logo).ok().filter(|b| cached_png(b)) { return Some(bytes); }
+            }
+        }
+    }
+    None
 }
 
 /// Runs inside the icon worker's COM apartment. Use the native extractors
@@ -1232,6 +1312,7 @@ fn shortcut_target_png(path: &str) -> Option<Vec<u8>> {
     let local_image = |file: &str| shell_image_png(file).or_else(|| file_icon(file).and_then(owned_icon_png));
     if let Some(link) = inspect_shortcut(Path::new(path)) {
         if !link.target.is_empty() {
+            if !local_disk_path(&link.target) { return alternate_link_icon(&link); }
             let shortcut = verified_shortcut(link)?;
             return shortcut.icon.as_ref().and_then(|(file, index)| extract_link_resource(file, *index))
                 .or_else(|| local_image(&shortcut.target));
@@ -1260,13 +1341,19 @@ fn is_shortcut(path: &str) -> bool {
 }
 
 fn window_icon(hwnd: HWND) -> Option<HICON> {
+    use windows::Win32::UI::WindowsAndMessaging::{GCLP_HICONSM, ICON_SMALL, ICON_SMALL2};
     unsafe {
-        let mut result: usize = 0;
-        SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 60, Some(&mut result));
-        if result == 0 {
-            result = GetClassLongPtrW(hwnd, GCLP_HICON);
+        for size in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut result = 0usize;
+            let sent = SendMessageTimeoutW(hwnd, WM_GETICON, WPARAM(size as usize), LPARAM(0), SMTO_ABORTIFHUNG, 60, Some(&mut result));
+            if result != 0 { return Some(HICON(result as *mut core::ffi::c_void)); }
+            if sent.0 == 0 { break; }
         }
-        if result == 0 { None } else { Some(HICON(result as *mut core::ffi::c_void)) }
+        for slot in [GCLP_HICON, GCLP_HICONSM] {
+            let result = GetClassLongPtrW(hwnd, slot);
+            if result != 0 { return Some(HICON(result as *mut core::ffi::c_void)); }
+        }
+        None
     }
 }
 
@@ -1312,7 +1399,7 @@ fn image_png(item: &windows::Win32::UI::Shell::IShellItem) -> Option<Vec<u8>> {
         };
         ReleaseDC(None, dc);
         let _ = DeleteObject(bmp.into());
-        if lines == 0 {
+        if lines == 0 || !px.chunks_exact(4).any(|p| p[3] > 0) {
             return None;
         }
         // Premultiplied BGRA -> straight RGBA.
@@ -1437,9 +1524,66 @@ fn resource_icon_png(key: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// Resolve games on the icon worker, never in the per-frame window list.
+/// Candidates are terminal local resources. An Internet shortcut is never
+/// given to a Windows image handler, even after all its candidates fail.
+pub fn game_icon_keys(key: &str) -> Option<Vec<String>> {
+    use super::games::{steam_icon_for_exe, steam_icon_for_uri};
+    if game_shortcut::is_url(key) {
+        let Some(game) = game_shortcut::read(key) else { return Some(Vec::new()) };
+        let mut keys = Vec::new();
+        if let Some(file) = game.icon {
+            let ext = Path::new(&file).extension()?.to_str()?;
+            if ext.eq_ignore_ascii_case("ico") {
+                keys.push(format!("file:{file}"));
+            } else if game.icon_index != 0 || ext.eq_ignore_ascii_case("dll") {
+                keys.push(format!("index:{}|{file}", game.icon_index));
+            } else if !file.replace('/', "\\").to_ascii_lowercase().ends_with(r"\steam.exe") {
+                keys.push(file);
+            }
+        }
+        if let Some(registered) = steam_icon_for_uri(&game.uri) {
+            if !keys.iter().any(|k| k.eq_ignore_ascii_case(&registered)) {
+                keys.push(registered);
+            }
+        }
+        return Some(keys);
+    }
+    if key.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("steam://")) {
+        return Some(steam_icon_for_uri(key).into_iter().collect());
+    }
+    if key.to_ascii_lowercase().ends_with(".exe") {
+        if let Some(registered) = steam_icon_for_exe(key) {
+            return Some(vec![registered, key.to_string()]);
+        }
+    }
+    None
+}
+
+fn indexed_resource(key: &str) -> Option<Vec<u8>> {
+    let (index, path) = key.split_once('|')?;
+    let index = index.parse::<i32>().ok()?;
+    let ext = Path::new(path).extension()?.to_str()?;
+    if !(ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll")) || !shell_link_resource(path) {
+        return None;
+    }
+    let file = path.to_owned();
+    with_com(move || extract_link_resource(&file, index)).flatten()
+}
+
+fn cached_png(bytes: &[u8]) -> bool {
+    // A partial cache write or an all-transparent shell bitmap must not
+    // permanently suppress a new extraction on the next run.
+    bytes.len() <= 1024 * 1024 && bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n")
+        && bytes.get(16..24).is_some_and(|wh| wh.chunks_exact(4).all(|x| (1..=512).contains(&u32::from_be_bytes(x.try_into().unwrap()))))
+        && image::load_from_memory(bytes).is_ok_and(|img| img.to_rgba8().pixels().any(|p| p[3] > 0))
+}
+
 /// PNG bytes of an icon key (file path, `hwnd:<n>` or `res:…`): the disk cache, else a fresh extraction (then cached on disk).
 pub fn icon_png(key: &str) -> Option<Vec<u8>> {
-    if game_shortcut::is_url(key) {
+    if let Some(indexed) = key.strip_prefix("index:") {
+        indexed_resource(indexed)
+    } else if game_shortcut::is_url(key) {
         // Read only a verified local icon file. Never let the shell render a URL shortcut.
         icon_png(&game_shortcut::read(key)?.icon?)
     } else if key.starts_with(RESOURCE_PREFIX) {
@@ -1451,7 +1595,7 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
         })
     } else if require_local(key).is_err() || (!key.starts_with(APPS_FOLDER_PREFIX) && !local_disk_path(key)) {
         None
-    } else if let Some(bytes) = disk_icon_path(key).and_then(|p| std::fs::read(p).ok()) {
+    } else if let Some(bytes) = disk_icon_path(key).and_then(|p| std::fs::read(p).ok()).filter(|b| cached_png(b)) {
         Some(bytes)
     } else {
         let path = key.to_string();
@@ -1460,7 +1604,12 @@ pub fn icon_png(key: &str) -> Option<Vec<u8>> {
                 return shortcut_target_png(&path);
             }
             let large = shell_image_png(&path);
-            large.or_else(|| if path.starts_with(APPS_FOLDER_PREFIX) { shell_item_icon(&path) } else { file_icon(&path) }.and_then(owned_icon_png))
+            large.or_else(|| {
+                if path.starts_with(APPS_FOLDER_PREFIX) { shell_item_icon(&path) } else { file_icon(&path) }.and_then(owned_icon_png)
+            }).filter(|png| cached_png(png)).or_else(|| {
+                if !path.to_ascii_lowercase().ends_with(".exe") || !shell_link_resource(&path) { return None; }
+                extract_link_resource(&path, 0)
+            })
         })
         .flatten();
         if let (Some(bytes), Some(file)) = (&png, disk_icon_path(key)) {
@@ -2241,6 +2390,21 @@ mod tests {
         for name in ["Internet Explorer.lnk", "Files.lnk", "explorer.lnk.url", "explorer.exe"] {
             assert!(explorer_shortcut_exe(name).is_none());
         }
+    }
+
+    #[test]
+    fn cached_icons_need_valid_visible_pixels() {
+        let encode = |alpha| {
+            let mut bytes = Vec::new();
+            let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([50, 60, 70, alpha]));
+            img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+            bytes
+        };
+        assert!(!cached_png(b"corrupt"));
+        assert!(!cached_png(&encode(0)));
+        let valid = encode(255);
+        assert!(!cached_png(&valid[..32]));
+        assert!(cached_png(&valid));
     }
 
     #[test]

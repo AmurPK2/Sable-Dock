@@ -4,7 +4,7 @@
 
 A compact liquid-glass dock for Windows with a local view of your coding activity. Pin apps, manage windows, launch games, and see Codex and Claude Code token counts without connecting a provider account.
 
-**1.0.2 · Windows x64 · Native Rust and Direct3D 12**
+**1.0.3 · Windows x64 · Native Rust and Direct3D 12**
 
 ## First run
 
@@ -35,6 +35,12 @@ The reader checks for new records every minute. It ignores unfinished lines unti
 ## Launching apps
 
 Pin local executables, Windows shortcuts and supported Steam or Epic game shortcuts. Sable Dock passes a validated game command to the registered launcher when you click. Browser and game clients have their own network access. Arbitrary web shortcuts, network shares and online-only placeholder files are excluded.
+
+Icons come from local Windows resources, installed programs and game launchers. Steam shortcuts, the Gaming Hub and running games can share artwork by game ID. Sable Dock does not fetch missing pictures. A leftover shortcut can show a generic application symbol until the program is installed again.
+
+## Start at sign-in
+
+Enable **Launch at login** in Settings. A typical installation uses the current user's Windows Run entry. Sable Dock can also recognize an existing limited, interactive sign-in task named `Sable Dock - <Windows username>` with one action pointing directly to this executable and no arguments. In that case the switch controls that task and removes the redundant Run entry. The app does not create scheduled tasks itself.
 
 ## Source
 

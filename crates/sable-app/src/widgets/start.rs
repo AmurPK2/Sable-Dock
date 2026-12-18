@@ -58,7 +58,14 @@ const RADIOS: [&str; 2] = ["wifi", "bluetooth"];
 struct App {
     name: String,
     target: String,
+    #[serde(default)]
     icon: String,
+}
+
+impl App {
+    fn icon_key(&self) -> &str {
+        if self.icon.trim().is_empty() { &self.target } else { &self.icon }
+    }
 }
 
 /// A Start menu folder, saved in the note `start-folders` as a JSON list.
@@ -924,7 +931,7 @@ impl StartMenu {
                 }
                 // Pressed: the icon sinks a little.
                 let s = if ui.held(b) && !dragging { ICON - 3.0 } else { ICON };
-                ui.app_icon(&app.icon, [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
+                ui.app_icon(app.icon_key(), [b[0] + (b[2] - s) / 2.0, b[1] + 12.0 + (ICON - s) / 2.0, s, s]);
                 ui.label(&app.name, 11.5, 500, b[0] + 6.0, b[2] - 12.0, b[1] + 66.0, Align::Center, cx.theme.text);
             }
             Item::Folder(i) => {
@@ -967,7 +974,7 @@ impl StartMenu {
         let s = ICON + 8.0;
         let ghost = [cx_ - s / 2.0, cy_ - s / 2.0, s, s];
         match (&d.app, &d.item) {
-            (Some(app), _) => ui.app_icon(&app.icon, ghost),
+            (Some(app), _) => ui.app_icon(app.icon_key(), ghost),
             (None, Item::Folder(i)) => {
                 if let Some(g) = self.groups.get(*i).cloned() {
                     folder_icon(ui, &g, ghost);
@@ -1415,7 +1422,7 @@ impl StartMenu {
                         if ui.clicked_with(b, Button::Right) {
                             picked = Some(((*app).clone(), true));
                         }
-                        ui.app_icon(&app.icon, [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0]);
+                        ui.app_icon(app.icon_key(), [ui.at(b, 8.0, 24.0), cy - crate::widgets::ls(12.0), 24.0, 24.0]);
                         let tw = b[2] - 48.0;
                         ui.label(&app.name, 13.0, 400, ui.at(b, 42.0, tw), tw, cy, Align::Start, text_c);
                     }
@@ -1624,7 +1631,7 @@ fn folder_icon(ui: &mut Ui, g: &Group, f: [f32; 4]) {
     for (k, a) in g.apps.iter().take(4).enumerate() {
         let x = f[0] + pad + (k % 2) as f32 * (s + gap);
         let y = f[1] + pad + (k / 2) as f32 * (s + gap);
-        ui.app_icon(&a.icon, [x, y, s, s]);
+        ui.app_icon(a.icon_key(), [x, y, s, s]);
     }
 }
 
@@ -1917,6 +1924,16 @@ mod tests {
         assert!(!cmds("obsidian").is_empty() && !cmds("powerpoint").is_empty());
         // Nothing runs before the results for this query arrived.
         assert_eq!(default_pick("obsidian", false, &cmds("obsidian"), &[]), None);
+    }
+
+    #[test]
+    fn start_pin_uses_target_when_its_icon_key_is_missing() {
+        let mut app: App = serde_json::from_value(serde_json::json!({"name":"Game", "target":r"C:\Games\Game.url"})).unwrap();
+        assert_eq!(app.icon_key(), r"C:\Games\Game.url");
+        app.icon = "  ".into();
+        assert_eq!(app.icon_key(), r"C:\Games\Game.url");
+        app.icon = "media:custom.png".into();
+        assert_eq!(app.icon_key(), "media:custom.png");
     }
 
     #[test]

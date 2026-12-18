@@ -2,7 +2,9 @@
 //! manifests, Riot metadata), then the Start menu shortcuts whose program lives in a game library (Battle.net, GOG, EA,
 //! Ubisoft, Rockstar…) or is a known game (Roblox, Minecraft). Nothing is launched or written here.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -23,7 +25,7 @@ pub struct Game {
     pub launch: String,
     /// Arguments for `launch` (Riot's client), empty otherwise.
     pub args: String,
-    /// Icon: `file:<path>` for an image / .ico read as is, else a path for the shell's icon; empty = none.
+    /// Icon: `file:<path>` for images, `index:<n>|<path>` for indexed resources, or a normal app icon key.
     pub icon: String,
 }
 
@@ -171,10 +173,51 @@ fn steam_root() -> Option<PathBuf> {
     reg_value(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath").map(|p| PathBuf::from(p.replace('/', "\\")))
 }
 
-fn uninstall_icon(sub: &str) -> Option<String> {
-    let keys: [(HKEY, &str); 2] =
-        [(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"), (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")];
-    keys.iter().find_map(|(hive, path)| reg_value(*hive, &format!(r"{path}\{sub}"), "DisplayIcon")).map(|i| i.trim_matches('"').to_string())
+/// DisplayIcon can be quoted and may end in a signed resource index. Preserve commas in filenames.
+fn display_icon(value: &str) -> (String, i32) {
+    let value = value.trim().trim_matches('"');
+    let (path, index) = value.rsplit_once(',').and_then(|(p, i)| Some((p, i.trim().parse::<i32>().ok()?))).unwrap_or((value, 0));
+    (app_search::clean_app_path(path), index)
+}
+
+/// Only image files go to the image decoder. Read program icons as Windows resources.
+fn steam_resource(path: &str, index: i32) -> Option<String> {
+    let p = Path::new(path);
+    if !app_search::local_disk_path(path) || !p.is_file() {
+        return None;
+    }
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "ico" | "png" | "jpg" | "jpeg" => {
+            // Ignore empty downloads and stale cache entries without decoding a whole image here.
+            let mut file = std::fs::File::open(p).ok()?;
+            if !(16..=16 * 1024 * 1024).contains(&file.metadata().ok()?.len()) {
+                return None;
+            }
+            let mut header = [0u8; 8];
+            file.read_exact(&mut header).ok()?;
+            let image = header == *b"\x89PNG\r\n\x1a\n" || header.starts_with(b"\xff\xd8\xff")
+                || (header.starts_with(&[0, 0, 1, 0]) && header[4..6] != [0, 0]);
+            image.then(|| format!("file:{path}"))
+        }
+        "exe" if p.file_name()?.eq_ignore_ascii_case("steam.exe") => None,
+        "exe" if index == 0 => super::tray_icons::has_own_icon(path).then(|| path.to_owned()),
+        "exe" | "dll" => Some(format!("index:{index}|{path}")),
+        _ => None,
+    }
+}
+
+fn registered_steam_icon(id: &str) -> Option<String> {
+    const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    let keys: [(HKEY, &str); 3] = [
+        (HKEY_LOCAL_MACHINE, UNINSTALL),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_CURRENT_USER, UNINSTALL),
+    ];
+    keys.iter().find_map(|(hive, base)| {
+        let value = reg_value(*hive, &format!(r"{base}\Steam App {id}"), "DisplayIcon")?;
+        let (path, index) = display_icon(&value);
+        steam_resource(&path, index)
+    })
 }
 
 /// The one file of `dir` that `keep` accepts (a lower-case name); None when several fit.
@@ -188,7 +231,10 @@ fn only_file(dir: &Path, keep: impl Fn(&str) -> bool) -> Option<PathBuf> {
 
 /// A program at the top of a game's folder that can be the game itself.
 fn game_exe(name: &str) -> bool {
-    name.ends_with(".exe") && !["crash", "unins", "setup", "install", "redist", "report", "helper"].iter().any(|w| name.contains(w))
+    name.ends_with(".exe") && name != "steam.exe" && ![
+        "crashhandler", "crashreport", "crashpad", "unins", "setup", "install", "redist", "helper", "anticheat", "anti-cheat",
+        "battleye", "updater", "service", "server", "shadercompileworker", "webview", "steamweb", "launcher",
+    ].iter().any(|w| name.contains(w))
 }
 
 /// Steam's small copy of a game's icon: `<40 hex digits>.jpg`.
@@ -196,16 +242,21 @@ fn steam_small_icon(name: &str) -> bool {
     name.strip_suffix(".jpg").is_some_and(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Steam registers an icon for most games, not all: then the game's own program, then Steam's small copy.
-fn steam_icon(root: &Path, library: &Path, id: &str, folder: Option<String>) -> String {
-    if let Some(ico) = uninstall_icon(&format!("Steam App {id}")).filter(|i| app_search::local_disk_path(i) && Path::new(i).is_file()) {
-        return format!("file:{ico}");
+/// Steam keeps the square icon beside rectangular cover art. Never pick an arbitrary image.
+fn cached_steam_icon(root: &Path, id: &str) -> Option<String> {
+    let cache = root.join(r"appcache\librarycache");
+    let dir = cache.join(id);
+    if let Some(icon) = only_file(&dir, steam_small_icon).and_then(|p| steam_resource(p.to_str()?, 0)) {
+        return Some(icon);
     }
-    let exe = folder.and_then(|f| only_file(&library.join(r"steamapps\common").join(f), game_exe)).map(|p| p.to_string_lossy().into_owned());
-    if let Some(exe) = exe.filter(|e| super::tray_icons::has_own_icon(e)) {
-        return exe;
+    for ext in ["png", "jpg", "ico"] {
+        for path in [dir.join(format!("icon.{ext}")), cache.join(format!("{id}_icon.{ext}"))] {
+            if let Some(icon) = path.to_str().and_then(|p| steam_resource(p, 0)) {
+                return Some(icon);
+            }
+        }
     }
-    only_file(&root.join(r"appcache\librarycache").join(id), steam_small_icon).map(|p| format!("file:{}", p.display())).unwrap_or_default()
+    None
 }
 
 /// A game client can list network libraries or online-only files. Avoid
@@ -218,9 +269,24 @@ fn read_manifest(path: impl AsRef<Path>) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-fn steam(out: &mut Vec<Game>) {
-    let Some(root) = steam_root() else { return };
-    let mut libraries = vec![root.clone()];
+struct SteamInstall {
+    id: String,
+    name: String,
+    folder: Option<PathBuf>,
+}
+
+/// Share manifest discovery between the Gaming Hub and the icon worker. Do not
+/// recursively call list() from an icon lookup: that also enumerates shell shortcuts.
+static STEAM_INSTALLS: Mutex<Option<(Instant, PathBuf, Arc<Vec<SteamInstall>>)>> = Mutex::new(None);
+
+fn steam_installs(root: &Path) -> Arc<Vec<SteamInstall>> {
+    if let Some((at, cached_root, entries)) = STEAM_INSTALLS.lock().as_ref() {
+        if root == cached_root && at.elapsed() < Duration::from_secs(60) {
+            return Arc::clone(entries);
+        }
+    }
+    let mut installed_games = Vec::new();
+    let mut libraries = vec![root.to_owned()];
     if let Ok(text) = read_manifest(root.join(r"steamapps\libraryfolders.vdf")) {
         for p in vdf_paths(&text) {
             let p = PathBuf::from(p);
@@ -244,12 +310,84 @@ fn steam(out: &mut Vec<Game>) {
             let (Some(id), Some(name)) = (vdf_value(&text, "appid"), vdf_value(&text, "name")) else { continue };
             // StateFlags 4 = fully installed.
             let installed = vdf_value(&text, "StateFlags").and_then(|f| f.parse::<u32>().ok()).is_some_and(|f| f & 4 != 0);
-            if !installed || !id.bytes().all(|b| b.is_ascii_digit()) || STEAM_SKIP.contains(&id.as_str()) || skipped(&name) || known(out, &name) {
+            if !installed || !valid_steam_id(&id) || file != format!("appmanifest_{id}.acf") || STEAM_SKIP.contains(&id.as_str()) || skipped(&name) {
                 continue;
             }
-            let icon = steam_icon(&root, &lib, &id, vdf_value(&text, "installdir"));
-            out.push(Game { name, source: "steam", launch: format!("steam://rungameid/{id}"), args: String::new(), icon });
+            let folder = vdf_value(&text, "installdir")
+                .filter(|f| !f.is_empty() && !f.contains(['/', '\\', ':', '\0']) && !f.ends_with(['.', ' ']))
+                .map(|f| lib.join(r"steamapps\common").join(f));
+            installed_games.push(SteamInstall { id, name, folder });
         }
+    }
+    let entries = Arc::new(installed_games);
+    *STEAM_INSTALLS.lock() = Some((Instant::now(), root.to_owned(), Arc::clone(&entries)));
+    entries
+}
+
+fn valid_steam_id(id: &str) -> bool {
+    id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn steam_uri_id(uri: &str) -> Option<&str> {
+    let (command, id) = uri.strip_suffix('/').unwrap_or(uri).rsplit_once('/')?;
+    (valid_steam_id(id) && (command.eq_ignore_ascii_case("steam://run") || command.eq_ignore_ascii_case("steam://rungameid"))).then_some(id)
+}
+
+fn installed_exe_icon(install: &SteamInstall) -> Option<String> {
+    let exe = only_file(install.folder.as_deref()?, game_exe)?;
+    steam_resource(exe.to_str()?, 0)
+}
+
+/// A Steam shortcut can outlive its IconFile. Always look up its own numeric app ID.
+pub(super) fn steam_icon_for_uri(uri: &str) -> Option<String> {
+    let id = steam_uri_id(uri)?;
+    registered_steam_icon(id).or_else(|| {
+        let root = steam_root()?;
+        cached_steam_icon(&root, id).or_else(|| {
+            steam_installs(&root).iter().find(|entry| entry.id == id).and_then(installed_exe_icon)
+        })
+    })
+}
+
+fn steam_game_folder(exe: &str) -> Option<String> {
+    let path = exe.replace('/', "\\").to_ascii_lowercase();
+    let (lib, rest) = path.rsplit_once(r"\steamapps\common\")?;
+    let (dir, relative) = rest.split_once('\\')?;
+    if dir.is_empty() || !game_exe(relative.rsplit('\\').next()?) || relative.split('\\').any(|part| {
+        matches!(part, "support" | "tools" | "thirdparty" | "redist" | "_commonredist" | "battleye" | "easyanticheat" | "crash" | "launcher")
+    }) {
+        return None;
+    }
+    Some(format!(r"{lib}\steamapps\common\{dir}"))
+}
+
+/// Icon worker only. Match the exact installed library and directory, including
+/// nested binaries. Avoid returning the same executable to the icon resolver.
+pub(super) fn steam_icon_for_exe(exe: &str) -> Option<String> {
+    let folder = steam_game_folder(exe)?;
+    if !app_search::local_disk_path(exe) {
+        return None;
+    }
+    let root = steam_root()?;
+    let entries = steam_installs(&root);
+    let entry = entries.iter().find(|g| g.folder.as_ref().is_some_and(|p| p.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&folder)))?;
+    registered_steam_icon(&entry.id)
+        .filter(|key| !key.replace('/', "\\").eq_ignore_ascii_case(&exe.replace('/', "\\")))
+        .or_else(|| cached_steam_icon(&root, &entry.id))
+}
+
+fn steam(out: &mut Vec<Game>) {
+    let Some(root) = steam_root() else { return };
+    for install in steam_installs(&root).iter() {
+        if known(out, &install.name) {
+            continue;
+        }
+        let id = &install.id;
+        let icon = registered_steam_icon(id)
+            .or_else(|| cached_steam_icon(&root, id))
+            .or_else(|| installed_exe_icon(install))
+            .unwrap_or_default();
+        out.push(Game { name: install.name.clone(), source: "steam", launch: format!("steam://rungameid/{id}"), args: String::new(), icon });
     }
 }
 
@@ -276,8 +414,15 @@ fn epic(out: &mut Vec<Game>) {
         } else {
             format!("com.epicgames.launcher://apps/{ns}%3A{item}%3A{app}?action=launch&silent=true")
         };
-        let exe = Path::new(&s("InstallLocation")).join(s("LaunchExecutable"));
-        let icon = if app_search::local_disk_path(&exe.to_string_lossy()) && exe.is_file() { exe.to_string_lossy().into_owned() } else { String::new() };
+        let exe = Path::new(&s("InstallLocation")).join(s("LaunchExecutable").replace('/', "\\"));
+        // A generic bootstrapper can have no artwork. Look beside it for
+        // the game's own, name-matched binary without changing what launches.
+        let icon_name = format!("{}.exe", name.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>());
+        let native = exe.with_file_name(icon_name);
+        let icon = [native, exe].into_iter().find_map(|p| {
+            let file = p.to_str()?;
+            (app_search::local_disk_path(file) && p.is_file() && super::tray_icons::has_own_icon(file)).then(|| file.to_owned())
+        }).unwrap_or_default();
         out.push(Game { name, source: "epic", launch, args: String::new(), icon });
     }
 }
@@ -357,6 +502,59 @@ fn others(out: &mut Vec<Game>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_icon_uris_are_numeric_and_unambiguous() {
+        assert_eq!(steam_uri_id("steam://rungameid/1234"), Some("1234"));
+        assert_eq!(steam_uri_id("STEAM://Run/1234/"), Some("1234"));
+        for bad in ["steam://run/0", "steam://run/", "steam://run/+1", "steam://run/1//", "steam://run/1/../2",
+                    "steam://run/18446744073709551616", "steam://open/library", "steam://run/3?x", "https://example.invalid/123"] {
+            assert!(steam_uri_id(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn steam_icon_resources_handle_indices_and_reject_network_paths() {
+        let path = r"C:\Games, Inc\Box Game\Game.exe";
+        assert_eq!(display_icon(&format!("\"{path}\", -24")), (path.into(), -24));
+        assert_eq!(display_icon(&format!("{path},0")), (path.into(), 0));
+        assert_eq!(display_icon(&format!("\"{path}\"")), (path.into(), 0));
+        for bad in [r"\\server\share\game.ico", "https://example.invalid/x.png", "game.ico", r"C:\game.ico:stream.png"] {
+            assert!(steam_resource(bad, 0).is_none(), "{bad}");
+        }
+        let exe = app_search::clean_app_path(r"%WINDIR%\explorer.exe");
+        assert_eq!(steam_resource(&exe, 0).as_deref(), Some(exe.as_str()));
+        assert_eq!(steam_resource(&exe, -24), Some(format!("index:-24|{exe}")));
+    }
+
+    #[test]
+    fn steam_running_icons_use_the_game_folder_only_for_game_binaries() {
+        let dir = r"f:\library\steamapps\common\my game";
+        assert_eq!(steam_game_folder("F:/Library/SteamApps/Common/My Game/bin/Win64/Main.exe").as_deref(), Some(dir));
+        for file in ["UnityCrashHandler64.exe", "CrashReportClient.exe", "Uninstall.exe", "Steam.exe",
+                     "GameLauncher.exe", "GameHelper.exe", "Tools/map.exe", "EasyAntiCheat/service.exe"] {
+            assert!(steam_game_folder(&format!(r"{dir}\{file}")).is_none(), "{file}");
+        }
+        assert!(steam_game_folder(r"C:\Programs\Main.exe").is_none());
+    }
+
+    #[test]
+    fn steam_cached_icons_skip_stale_files_and_non_icon_art() {
+        let temp = std::env::temp_dir().join(format!("sable-game-icons-{}", std::process::id()));
+        let cache = temp.join(r"appcache\librarycache");
+        let dir = cache.join("123");
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join("header.jpg");
+        let hashed = dir.join("7807d6dcd71d8161465619b4f041794b0353a6d0.jpg");
+        let legacy = cache.join("123_icon.png");
+        let icon = image::RgbaImage::from_pixel(32, 32, image::Rgba([4, 10, 30, 255]));
+        icon.save_with_format(&header, image::ImageFormat::Png).unwrap();
+        std::fs::write(&hashed, b"expired game icon metadata").unwrap();
+        assert!(cached_steam_icon(&temp, "123").is_none());
+        icon.save(&legacy).unwrap();
+        assert_eq!(cached_steam_icon(&temp, "123"), Some(format!("file:{}", legacy.display())));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 
     #[test]
     fn valve_and_riot_files_parse() {

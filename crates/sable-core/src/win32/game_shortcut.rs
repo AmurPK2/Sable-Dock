@@ -9,6 +9,7 @@ use super::app_search::{clean_app_path, local_disk_path};
 pub(super) struct GameShortcut {
     pub uri: String,
     pub icon: Option<String>,
+    pub icon_index: i32,
 }
 
 pub(super) fn game_uri(uri: &str) -> bool {
@@ -89,7 +90,7 @@ fn parse(bytes: &[u8]) -> Option<GameShortcut> {
     if text.contains('\0') {
         return None;
     }
-    let (mut active, mut uri, mut icon) = (false, None, None);
+    let (mut active, mut uri, mut icon, mut icon_index) = (false, None, None, 0);
     for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
         if line.starts_with('[') {
             active = line.eq_ignore_ascii_case("[InternetShortcut]");
@@ -104,10 +105,12 @@ fn parse(bytes: &[u8]) -> Option<GameShortcut> {
                 uri = Some(value.trim().to_string());
             } else if key.trim().eq_ignore_ascii_case("IconFile") {
                 icon = Some(clean_app_path(value));
+            } else if key.trim().eq_ignore_ascii_case("IconIndex") {
+                icon_index = value.trim().parse().unwrap_or(0);
             }
         }
     }
-    Some(GameShortcut { uri: uri?, icon })
+    Some(GameShortcut { uri: uri?, icon, icon_index })
 }
 
 #[cfg(test)]
@@ -146,6 +149,8 @@ mod tests {
 
     #[test]
     fn url_file_uses_only_the_game_command() {
+        let indexed = parse(b"[InternetShortcut]\nURL=steam://run/730\nIconIndex=-123\nIconFile=C:\\Games\\icons.dll").unwrap();
+        assert_eq!(indexed.icon_index, -123);
         let sample = "[InternetShortcut]\r\nIconFile=\\\\host\\icon.ico\r\nURL=steam://rungameid/730\r\n";
         assert_eq!(parse(sample.as_bytes()).unwrap().uri, "steam://rungameid/730");
         let utf16: Vec<u8> = format!("\u{feff}{sample}")

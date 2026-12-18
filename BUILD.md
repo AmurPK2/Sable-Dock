@@ -36,4 +36,4 @@ For this toolchain the test executables also need the Clang linker. Compile each
 
 ## Removing a local installation
 
-Disable launch at login in Settings and quit using the dock menu or `.\sable-dock.exe --quit`. Confirm the Windows taskbar is back. Then remove the application folder and its shortcut. Local preferences and saved items live separately in `%APPDATA%\SableDock`. Back up any notes and layouts you want before removing a profile.
+Disable launch at login in Settings and quit using the dock menu or `.\sable-dock.exe --quit`. Confirm the Windows taskbar is back. If you installed an optional sign-in task, remove the matching `Sable Dock - <Windows username>` entry in Task Scheduler after checking its action points to this installation. Then remove the application folder and its shortcut. Local preferences and saved items live separately in `%APPDATA%\SableDock`. Back up any notes and layouts you want before removing a profile.

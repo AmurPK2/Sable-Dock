@@ -438,6 +438,57 @@ fn note_foreground(own_pid: u32) {
     }
 }
 
+/// Decode a verified local image, or use the native Windows icon extractor.
+/// Only small image resources go to the byte decoder. A program may be many GB.
+fn local_icon_mips(key: &str) -> Option<Vec<Vec<u8>>> {
+    if let Some(path) = key.strip_prefix("file:") {
+        use std::io::Read;
+        let file = std::path::Path::new(path);
+        if !app_search::local_disk_path(path) || !file.is_file() { return None; }
+        let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+        if matches!(ext.as_str(), "exe" | "dll") {
+            return ui::icons::icon_mips(&apps_enum::icon_png(path)?);
+        }
+        if !matches!(ext.as_str(), "ico" | "jpg" | "jpeg" | "png" | "bmp" | "webp") { return None; }
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::fs::File::open(file).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 > LIMIT { return None; }
+        return ui::icons::icon_mips(&bytes).or_else(|| {
+            if ext != "ico" { return None; }
+            ui::icons::icon_mips(&apps_enum::icon_png(path)?)
+        });
+    }
+    ui::icons::icon_mips(&apps_enum::icon_png(key)?)
+}
+
+fn launcher_icon_mips(key: &str) -> Option<Vec<Vec<u8>>> {
+    resolved_launcher_icon(key).or_else(|| {
+        // A leftover Start shortcut can outlive the app itself. Avoid blank
+        // tiles without putting a placeholder into the persistent icon cache.
+        if key.to_ascii_lowercase().ends_with(".lnk") && app_search::local_disk_path(key) {
+            ui::icons::lucide_mips("app-window")
+        } else {
+            None
+        }
+    })
+}
+
+fn resolved_launcher_icon(key: &str) -> Option<Vec<Vec<u8>>> {
+    // Windows also lists web-only support links in AppsFolder. Use a
+    // bundled globe without handing the address to Windows or a browser.
+    if key.strip_prefix(apps_enum::APPS_FOLDER_PREFIX).is_some_and(|id| {
+        let id = id.to_ascii_lowercase();
+        id.starts_with("http://") || id.starts_with("https://")
+    }) {
+        return ui::icons::lucide_mips("globe");
+    }
+    match apps_enum::game_icon_keys(key) {
+        Some(candidates) => candidates.iter().find_map(|k| local_icon_mips(k)),
+        None => local_icon_mips(key),
+    }
+}
+
 /// Decodes icons off the UI thread: sable-core's PNG (disk cache or a fresh HICON / shell extraction) -> mips.
 fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
@@ -450,12 +501,6 @@ fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
                 ui::icons::mark_mips()
             } else if let Some(theme) = key.strip_prefix("sable:") {
                 widgets::brand::capsule_png(theme).and_then(ui::icons::icon_mips)
-            } else if let Some(path) = key.strip_prefix("file:") {
-                // An image or .ico read as is (Gaming Hub: Steam and Riot ship their game icons as files), else the picture
-                // Windows shows for that file: some .ico files are not ones the decoder reads.
-                if !app_search::local_disk_path(path) { None } else {
-                    std::fs::read(path).ok().and_then(|b| ui::icons::icon_mips(&b)).or_else(|| ui::icons::icon_mips(&apps_enum::icon_png(path)?))
-                }
             } else if let Some(name) = key.strip_prefix("media:") {
                 ui::icons::picture_bytes(name).and_then(|b| ui::icons::icon_mips(&b))
             } else if key.starts_with("settings:") {
@@ -466,9 +511,10 @@ fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
                 widgets::devices::glyph_png(&key).and_then(ui::icons::icon_mips)
             } else if key.starts_with("picker:") {
                 picker::icon_png(&key).and_then(ui::icons::icon_mips)
+            } else if key.starts_with("data:") {
+                ui::icons::picture_bytes(&key).and_then(|png| ui::icons::icon_mips(&png))
             } else {
-                let png = if key.starts_with("data:") { ui::icons::picture_bytes(&key) } else { apps_enum::icon_png(&key) };
-                png.and_then(|png| ui::icons::icon_mips(&png))
+                launcher_icon_mips(&key)
             };
             if proxy.send_event(UserEvent::Icon(key, mips)).is_err() {
                 return;
@@ -2415,7 +2461,7 @@ impl App {
                 for (k, bar) in self.bars.iter_mut().enumerate() {
                     if k != i {
                         bar.dock.settings.app_order = order.clone();
-                        bar.dock.set_apps(self.apps.clone());
+                        bar.dock.sync_apps(self.apps.clone());
                         bar.redraw();
                     }
                 }
@@ -3494,7 +3540,7 @@ impl App {
             }
         }
         if new.launch_at_login != old.launch_at_login {
-            set_autostart(new.launch_at_login);
+            set_autostart(new.launch_at_login, true);
         }
         if new.music_ambiance != old.music_ambiance || new.matched_glass() != old.matched_glass() {
             self.sync_ambient();
@@ -4089,7 +4135,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         // Re-points the Run value at this exe on every start (a moved build keeps launching).
         static AUTOSTART: std::sync::Once = std::sync::Once::new();
-        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login));
+        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login, false));
         static TRAY: std::sync::Once = std::sync::Once::new();
         TRAY.call_once(|| {
             // Live notification-area icons; its window exists only while the taskbar is replaced.
@@ -5129,17 +5175,68 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
-/// « Lancer au démarrage de la session »: HKCU Run value, set to this exe or removed.
-fn set_autostart(on: bool) {
+/// An optional user-installed sign-in task supersedes the Run entry. Manage
+/// only an interactive, limited task with one action pointing to this binary.
+/// Never create a task or override a manual Task Scheduler disable on launch.
+fn sign_in_task(on: bool, user_change: bool) -> bool {
+    use windows::Win32::Foundation::VARIANT_BOOL;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::TaskScheduler::{
+        IExecAction, ITaskService, TaskScheduler, TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_LUA,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::{BSTR, Interface};
+
+    apps_enum::with_com(move || unsafe {
+        let user = std::env::var("USERNAME").ok()?;
+        if user.is_empty() || user.contains(['\\', '/']) { return None; }
+        let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).ok()?;
+        let empty = VARIANT::default();
+        svc.Connect(&empty, &empty, &empty, &empty).ok()?;
+        let folder = svc.GetFolder(&BSTR::from("\\")).ok()?;
+        let task = folder.GetTask(&BSTR::from(format!("Sable Dock - {user}"))).ok()?;
+        let definition = task.Definition().ok()?;
+        let principal = definition.Principal().ok()?;
+        let (mut account, mut logon, mut level) = (BSTR::default(), Default::default(), Default::default());
+        principal.UserId(&mut account).ok()?;
+        principal.LogonType(&mut logon).ok()?;
+        principal.RunLevel(&mut level).ok()?;
+        let account = account.to_string();
+        if !account.rsplit('\\').next()?.eq_ignore_ascii_case(&user) || logon != TASK_LOGON_INTERACTIVE_TOKEN || level != TASK_RUNLEVEL_LUA {
+            return None;
+        }
+        let actions = definition.Actions().ok()?;
+        let mut count = 0;
+        actions.Count(&mut count).ok()?;
+        if count != 1 { return None; }
+        let action: IExecAction = actions.get_Item(1).ok()?.cast().ok()?;
+        let mut path = BSTR::default();
+        let mut args = BSTR::default();
+        action.Path(&mut path).ok()?;
+        action.Arguments(&mut args).ok()?;
+        if !args.is_empty() || !path.to_string().eq_ignore_ascii_case(std::env::current_exe().ok()?.to_str()?) {
+            return None;
+        }
+        let enabled = task.Enabled().ok()?.0 != 0;
+        if (user_change || !on) && enabled != on {
+            task.SetEnabled(VARIANT_BOOL(if on { -1 } else { 0 })).ok()?;
+        }
+        Some(())
+    }).flatten().is_some()
+}
+
+/// Use a single sign-in mechanism. Standalone installs use the current user's Run key.
+fn set_autostart(on: bool, user_change: bool) {
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW};
     use windows::core::w;
+    let task = sign_in_task(on, user_change);
     let mut key = HKEY::default();
     unsafe {
         // Opens it, or makes it: an account where no program ever asked to start has no Run key.
         if RegCreateKeyW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), &mut key).is_err() {
             return;
         }
-        if on {
+        if on && !task {
             if let Ok(exe) = std::env::current_exe() {
                 let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
                 let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
@@ -5412,6 +5509,70 @@ fn pick_media_bar(
         }
     }
     Some(1)
+}
+
+#[cfg(test)]
+mod launcher_icon_tests {
+    use super::*;
+
+    #[test]
+    fn reject_remote_or_unrecognized_icon_keys() {
+        for key in [r"file:\\host\share\a.ico", "file:https://example.org/a.png",
+            "steam://run/1/args", "steam://run/not-a-game", r"index:4|\\server\share\a.dll",
+            r"file:C:\Windows\win.ini", r"index:0|C:\Windows\win.ini", "https://example.org/a.url"] {
+            assert!(launcher_icon_mips(key).is_none(), "{key}");
+        }
+    }
+
+    /// Explicit local diagnostic. Does not launch apps or games. Can populate
+    /// the normal icon cache. Never prints window titles or shortcut paths.
+    #[test]
+    #[ignore = "Reads this PC's installed applications, game metadata and dock windows"]
+    fn live_launcher_icon_coverage() {
+        use std::collections::BTreeMap;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut counts = BTreeMap::new();
+        let mut steam = std::collections::HashSet::new();
+        let mut missing = 0;
+        let mut check = |group: &'static str, name: &str, key: &str| {
+            let count = counts.entry(group).or_insert((0, 0));
+            count.1 += 1;
+            let resolved = resolved_launcher_icon(key);
+            if resolved.is_none() {
+                eprintln!("No native artwork for {group} #{} {name}", count.1);
+            }
+            let Some(img) = resolved.or_else(|| launcher_icon_mips(key)) else {
+                eprintln!("Missing {group} #{} {name}", count.1);
+                missing += 1;
+                return None;
+            };
+            assert!(img[0].chunks_exact(4).any(|p| p[3] != 0));
+            let mut hash = DefaultHasher::new();
+            img[0].hash(&mut hash);
+            count.0 += 1;
+            Some(hash.finish())
+        };
+        for app in app_search::all() {
+            check("indexed", &app.name, &app.path);
+        }
+        for app in apps_enum::list_apps() {
+            check("dock", "", &app.icon_key);
+        }
+        // Wallpaper Engine is a Steam application excluded from the games-only list.
+        if std::env::var_os("SABLEDOCK_CHECK_WALLPAPER_ENGINE").is_some() {
+            check("Steam utility", "Wallpaper Engine", "steam://rungameid/431960");
+        }
+        for game in sable_core::win32::games::list() {
+            let icon = check(game.source, &game.name, &game.icon);
+            if game.source == "steam" {
+                let from_uri = check("steam URI", &game.name, &game.launch);
+                assert_eq!(icon, from_uri, "Steam launch and library icon mismatch");
+                if let Some(hash) = icon { steam.insert(hash); }
+            }
+        }
+        println!("Loaded and total: {counts:?}. Unique Steam images: {}", steam.len());
+        assert_eq!(missing, 0);
+    }
 }
 
 #[cfg(test)]

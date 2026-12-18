@@ -1484,15 +1484,30 @@ impl Dock {
 
     /// Apply a fresh app list (saved order first); returns the icon keys the loader must fetch.
     pub fn set_apps(&mut self, list: Vec<AppEntry>) -> Vec<String> {
+        self.sync_apps(list);
+        // For a scrolling strip the next frame knows which icons actually fit.
+        if self.drag.is_some() || self.views[0].is_some() {
+            return Vec::new();
+        }
+        self.icons.visible_icons(self.apps.iter().map(|app| app.icon_key.as_str()))
+    }
+
+    /// Update the layout without reserving icon requests. Callers synchronizing a
+    /// drag or reorder leave the actual requests to the next rendered frame.
+    pub fn sync_apps(&mut self, list: Vec<AppEntry>) {
         if self.drag.is_some() {
             self.pending = Some(list);
-            return Vec::new();
+            return;
         }
         self.apps = drag::order_apps(list, &self.settings.app_order, self.settings.apps_max as usize);
         // The user's own pictures replace the app icons (`media:` keys, loaded like the others).
         for a in &mut self.apps {
             if let Some(name) = self.settings.app_icons.get(&a.id) {
                 a.icon_key = format!("media:{name}");
+            } else if a.icon_key.trim().is_empty() {
+                if let Some(target) = a.pinned_path.as_ref().or(a.launch_path.as_ref()).or(a.exe_path.as_ref()) {
+                    a.icon_key.clone_from(target);
+                }
             }
         }
         // A live dock stays hidden until its first capture, which needs the pill's width before any `frame` ran
@@ -1508,8 +1523,6 @@ impl Dock {
             }
         }
         self.publish_start_pins();
-        let keys: Vec<String> = self.apps.iter().map(|a| a.icon_key.clone()).collect();
-        keys.into_iter().filter(|k| self.icons.should_load(k)).collect()
     }
 
     /// The Start menu's « Pinned » grid: Sable Dock's own Start pins once the user chose any (`kv.start_pins`), else the
@@ -2053,9 +2066,8 @@ impl Dock {
         }
         moving |= approach(&mut self.label, if label_on && self.label_app.is_some() { 1.0 } else { 0.0 }, 1.0 - (-dt * LABEL_RATE).exp(), 0.003);
 
-        // Running dots; the icons on show stay the most recently used layers.
+        // Running dots.
         for a in &self.apps {
-            self.icons.get(&a.icon_key);
             let target = if a.is_active { 14.0 } else if a.windows.is_empty() { 0.0 } else { 4.0 };
             let w = self.dots.entry(a.id.clone()).or_insert(target);
             moving |= approach(w, target, k, 0.05);
@@ -2064,18 +2076,12 @@ impl Dock {
         // An app-icon theme's Start button shows that theme's own Sable Dock capsule (loaded like an app icon).
         let rims = widgets::brand::GLASS_RIMS.iter().filter(|_| is_glass(&self.theme)).map(|id| widgets::brand::capsule_key(id));
         let capsule = (!self.settings.start_button_windows_logo).then(|| start_capsule(&self.theme)).flatten();
-        for key in capsule.into_iter().chain(rims).filter(|_| self.media.is_none()) {
-            if self.icons.get(&key).is_none() {
-                self.widgets.want_icons.push(key);
-            }
-        }
+        self.widgets.want_icons.extend(capsule.into_iter().chain(rims).filter(|_| self.media.is_none()));
         if let Some(menu) = &self.menu {
             for e in &menu.entries {
                 let Some(name) = e.action.lucide() else { continue };
                 let key = crate::ui::icons::lucide_key(name);
-                if self.icons.get(&key).is_none() {
-                    self.widgets.want_icons.push(key);
-                }
+                self.widgets.want_icons.push(key);
             }
         }
         let wave_wake = self.step_beat(dt);
@@ -2199,13 +2205,17 @@ impl Dock {
             texts.append(&mut feedback.texts);
         }
         let focus = self.widgets.wants_focus();
-        let mut load_icons = Vec::new();
-        for k in std::mem::take(&mut self.widgets.want_icons) {
-            // `get` keeps the icons on show the most recently used layers.
-            if self.icons.get(&k).is_none() && self.icons.should_load(&k) {
-                load_icons.push(k);
+        // A flyout can evict an app layer without changing the Windows app list.
+        // Revisit visible slots each frame, including newly scrolled-in or reordered apps.
+        let visible = slots.iter().zip(&strip).filter_map(|(&(i, _, _), &(x, w))| {
+            let left = pill[0] + x;
+            if app_view.is_some_and(|(start, width)| left + w <= start || left >= start + width) {
+                return None;
             }
-        }
+            self.apps.get(i).map(|app| app.icon_key.as_str())
+        });
+        let load_icons = self.icons.visible_icons(visible.chain(self.widgets.want_icons.iter().map(String::as_str)));
+        self.widgets.want_icons.clear();
         let mut load_pictures = Vec::new();
         for (k, src) in std::mem::take(&mut self.widgets.want_pictures) {
             if self.pictures.layers.get(&k).is_none() && !src.is_empty() && self.pictures.layers.should_load(&k) {
@@ -3205,6 +3215,10 @@ impl Dock {
     pub fn dismiss(&mut self) -> bool {
         self.press = None;
         self.drag = None;
+        let changed = self.pending.is_some();
+        if let Some(list) = self.pending.take() {
+            self.sync_apps(list);
+        }
         let tray = self.tray_press.take().is_some();
         if tray { self.preview_pin(None); }
         self.pull = None;
@@ -3218,7 +3232,7 @@ impl Dock {
         self.close_preview();
         let flyout = self.widgets.close();
         self.widgets.input.active = None;
-        self.menu.take().is_some() || had || flyout || tray
+        self.menu.take().is_some() || had || flyout || tray || changed
     }
 
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
@@ -3235,7 +3249,7 @@ impl Dock {
         let apps = std::mem::take(&mut self.apps);
         self.apps = drag::order_apps(apps, &order, 0);
         if let Some(list) = self.pending.take() {
-            self.set_apps(list);
+            self.sync_apps(list);
         }
         (to != d.from).then_some(Command::SaveOrder(order))
     }
@@ -3822,6 +3836,54 @@ mod tests {
         d.pointer_move(p);
         d.pointer_down(b, p, None);
         d.pointer_up(b, p, &mut Fixed, 1.0)
+    }
+
+    #[test]
+    fn visible_app_icons_are_requested_again_after_eviction() {
+        let mut d = dock(Lang::En);
+        d.icons = Layers::with_cap(3);
+        for key in ["a.exe", "b.exe", "c.exe", "flyout"] {
+            d.icons.assign(key);
+        }
+        assert!(d.icons.peek("a.exe").is_none());
+        let first = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(first.load_icons.iter().any(|k| k == "a.exe"));
+        let next = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(!next.load_icons.iter().any(|k| k == "a.exe"));
+    }
+
+    #[test]
+    fn app_icons_arriving_during_drag_are_requested_on_drop_or_cancel() {
+        for cancel in [false, true] {
+            let mut d = dock(Lang::En);
+            d.drag = Some(Drag { from: 0, grab: 0.0, x: 0.0 });
+            let mut pin = app("new", &[]);
+            pin.icon_key.clear();
+            assert!(d.set_apps(vec![pin]).is_empty());
+            if cancel {
+                assert!(d.dismiss());
+            } else {
+                let drag = d.drag.take().unwrap();
+                let _ = d.drop_drag(drag);
+            }
+            assert!(d.pending.is_none());
+            let f = d.frame(1.0, &mut Fixed, 1.0);
+            assert!(f.load_icons.iter().any(|k| k == "new.lnk"));
+        }
+    }
+
+    #[test]
+    fn scrolling_app_icons_are_requested_only_as_they_come_into_view() {
+        let mut d = Dock::new(Settings::default(), Lang::En);
+        d.set_window(480.0, d.window_height());
+        d.set_layout(vec![Item { instance: "apps".into(), widget: "apps".into(), span: Span::Auto }]);
+        assert!(d.set_apps((0..80).map(|i| app(&format!("a{i}"), &[])).collect()).is_empty());
+        let first = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(first.load_icons.iter().any(|k| k == "a0.exe"));
+        assert!(!first.load_icons.iter().any(|k| k == "a79.exe"));
+        d.scroll[0] = d.max_scroll(0);
+        let last = d.frame(1.0, &mut Fixed, 1.0);
+        assert!(last.load_icons.iter().any(|k| k == "a79.exe"));
     }
 
     #[test]
