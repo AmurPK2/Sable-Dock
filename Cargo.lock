@@ -1920,7 +1920,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sable-app"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1944,7 +1944,7 @@ dependencies = [
 
 [[package]]
 name = "sable-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64",
  "chrono",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "sable-render"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bytemuck",
  "glyphon",

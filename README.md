@@ -4,7 +4,7 @@
 
 A compact liquid-glass dock for Windows with a local view of your coding activity. Pin apps, manage windows, launch games, and see Codex and Claude Code token counts without connecting a provider account.
 
-**1.0.1 · Windows x64 · Native Rust and Direct3D 12**
+**1.0.2 · Windows x64 · Native Rust and Direct3D 12**
 
 ## First run
 

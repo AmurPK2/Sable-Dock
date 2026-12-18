@@ -626,7 +626,10 @@ fn inspect_shortcut(path: &Path) -> Option<Shortcut> {
 /// Automatic inspection only uses verified, local files. Stale custom icons
 /// still permit display of the app's executable icon.
 fn local_shortcut(path: &Path) -> Option<Shortcut> {
-    let mut link = inspect_shortcut(path)?;
+    verified_shortcut(inspect_shortcut(path)?)
+}
+
+fn verified_shortcut(mut link: Shortcut) -> Option<Shortcut> {
     if is_shortcut(&link.target) || !local_disk_path(&link.target) {
         return None;
     }
@@ -963,16 +966,15 @@ pub fn exe_matches(pin: &str, win: &str) -> bool {
     (pf == wf && (w.starts_with(&format!("{root}\\")) || same_package())) || (pf == "update.exe" && version_root(wd) == Some(root))
 }
 
-/// The executable a pin stands for. File Explorer's taskbar shortcut points at a shell folder, not an exe.
-// shortcut: recognised by the shortcut's file name (Windows writes « File Explorer.lnk » here); resolve the
-// shortcut's PIDL to the shell's folder view if another Windows language names it differently.
-fn pin_exe(pin: &Pin) -> Option<String> {
-    if pin.exe.is_some() {
-        return pin.exe.clone();
-    }
-    let file = pin.target.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
+/// Windows can pin Explorer as a shell folder with no filesystem target.
+fn explorer_shortcut_exe(path: &str) -> Option<String> {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
     (file == "file explorer.lnk" || file == "explorer.lnk")
         .then(|| format!(r"{}\explorer.exe", std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into())))
+}
+
+fn pin_exe(pin: &Pin) -> Option<String> {
+    pin.exe.clone().or_else(|| explorer_shortcut_exe(&pin.target))
 }
 
 #[cfg(test)]
@@ -1207,19 +1209,41 @@ unsafe fn pidl_icon(pidl: *const ITEMIDLIST) -> Option<HICON> {
     if ok != 0 && !info.hIcon.is_invalid() { Some(info.hIcon) } else { None }
 }
 
-/// Extract the verified local icon or executable. Falling back to the raw
-/// shortcut or its embedded item list can cause Windows to access a share.
-fn shortcut_target_png(path: &str) -> Option<Vec<u8>> {
+/// A shell-folder link can still name a local icon resource, including on a
+/// localized copy of Windows. Never ask the shell to render the link or its PIDL.
+fn shell_link_resource(file: &str) -> bool {
+    Path::new(file).extension().and_then(|x| x.to_str()).is_some_and(|ext| {
+        ["exe", "dll", "ico", "icl"].iter().any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    }) && local_disk_path(file) && require_local(file).is_ok()
+}
+
+fn extract_link_resource(file: &str, index: i32) -> Option<Vec<u8>> {
     use windows::Win32::UI::Shell::SHDefExtractIconW;
-    let shortcut = local_shortcut(Path::new(path))?;
-    if let Some((file, index)) = shortcut.icon {
-        let file = wide(&file);
-        let mut icon = HICON::default();
-        if unsafe { SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, ICON_PX as u32) }.is_ok() && !icon.is_invalid() {
-            return owned_icon_png(icon);
+    let file = wide(file);
+    let mut icon = HICON::default();
+    let status = unsafe { SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut icon), None, ICON_PX as u32) };
+    if status.is_err() || icon.is_invalid() { return None; }
+    owned_icon_png(icon)
+}
+
+/// Runs inside the icon worker's COM apartment. Use the native extractors
+/// directly here so the fallback never queues a second job on the same thread.
+fn shortcut_target_png(path: &str) -> Option<Vec<u8>> {
+    let local_image = |file: &str| shell_image_png(file).or_else(|| file_icon(file).and_then(owned_icon_png));
+    if let Some(link) = inspect_shortcut(Path::new(path)) {
+        if !link.target.is_empty() {
+            let shortcut = verified_shortcut(link)?;
+            return shortcut.icon.as_ref().and_then(|(file, index)| extract_link_resource(file, *index))
+                .or_else(|| local_image(&shortcut.target));
+        }
+        if let Some((file, index)) = link.icon.filter(|(file, _)| shell_link_resource(file)) {
+            if let Some(png) = extract_link_resource(&file, index) {
+                return Some(png);
+            }
         }
     }
-    shell_image_png(&shortcut.target).or_else(|| file_icon(&shortcut.target).and_then(owned_icon_png))
+    let explorer = explorer_shortcut_exe(path).filter(|file| shell_link_resource(file))?;
+    local_image(&explorer)
 }
 
 /// The PNG of an icon that is ours to destroy.
@@ -2207,6 +2231,48 @@ fn shell_exec(verb: &str, target: &str, args: Option<&str>, show: SHOW_WINDOW_CM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_shortcut_fallback_is_limited_to_known_names() {
+        for name in [r"C:\Pinned\File Explorer.lnk", "D:/Apps/EXPLORER.LNK"] {
+            let exe = explorer_shortcut_exe(name).unwrap();
+            assert!(exe.to_ascii_lowercase().ends_with(r"\explorer.exe"));
+        }
+        for name in ["Internet Explorer.lnk", "Files.lnk", "explorer.lnk.url", "explorer.exe"] {
+            assert!(explorer_shortcut_exe(name).is_none());
+        }
+    }
+
+    #[test]
+    fn shell_link_icons_do_not_authorize_launch_targets_or_remote_resources() {
+        for file in [
+            r"\\example.invalid\share\app.ico", "https://example.invalid/app.ico",
+            r"\\?\UNC\server\share\app.dll", "shell:AppsFolder", "relative.ico",
+            r"C:\app.lnk", r"C:\app.url", r"C:\app.scf", r"C:\app.ico:stream.ico",
+        ] {
+            assert!(!shell_link_resource(file), "unexpected icon source: {file}");
+        }
+        let explorer = explorer_shortcut_exe("Explorer.lnk").unwrap();
+        assert!(shell_link_resource(&explorer));
+        let link = Shortcut { target: String::new(), dir: String::new(), args: String::new(), icon: Some((explorer, 0)) };
+        assert!(verified_shortcut(link).is_none());
+    }
+
+    #[test]
+    #[ignore = "Requires File Explorer pinned to the Windows taskbar. Reads the shortcut without launching it."]
+    fn live_file_explorer_taskbar_icon() {
+        let path = pinned_dir().unwrap().join("File Explorer.lnk");
+        let key = path.to_str().unwrap().to_owned();
+        assert!(local_disk_path(&key));
+        let bytes = with_com(move || shortcut_target_png(&key)).flatten().expect("File Explorer icon");
+        let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        let visible = image.pixels().filter(|p| p[3] > 128).count();
+        let colored = image.pixels().filter(|p| p[3] > 128 && p[0].abs_diff(p[2]) > 30).count();
+        assert!(image.width() >= 32 && image.height() >= 32);
+        assert!(visible > (image.width() * image.height() / 8) as usize);
+        assert!(colored > 0, "expected a colored folder icon");
+        println!("Explorer icon {}x{}, {visible} visible pixels, {colored} colored pixels", image.width(), image.height());
+    }
 
     #[test]
     fn only_ordinary_shortcut_launches_use_the_default_shell_verb() {
